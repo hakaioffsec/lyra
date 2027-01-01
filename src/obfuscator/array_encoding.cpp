@@ -16,6 +16,7 @@
 #include "llvm/IR/NoFolder.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/CBindingWrapping.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/TargetParser/Triple.h"
 #include <cstdint>
 #include <functional>
@@ -30,7 +31,7 @@ constexpr StringLiteral Budget = "lyra.array_encode.budget";
 constexpr uint64_t ArrayLimit = 8, ArrayBytes = 4096, ModuleBytes = 16384;
 constexpr uint64_t ArrayLoads = 32, ArrayCopies = 4, ModuleLoads = 128,
                    ModuleCopies = 16, FunctionGrowth = 256, ModuleGrowth = 2048,
-                   IndexedFunctionGrowth = 768, IndexedModuleGrowth = 6144;
+                   IndexedFunctionGrowth = 1152, IndexedModuleGrowth = 9216;
 // A scalar load adds two instructions. A copy uses at most two address
 // calculations, a load, barrier, XOR and store per 8/4/2/1-byte chunk, minus
 // the original call. Zero-length copies add nothing (and remove one call).
@@ -495,22 +496,117 @@ struct IndexedPlan {
   unsigned ElemCipherFamily = 0;
   bool HasPerm = false;
   bool IsPow2 = false;
+  bool UseNonPow2Feistel = false;
+  bool UseWhiteBoxPair = false;
+  unsigned FeistelBits = 0;
+  unsigned FeistelSh1 = 17;
+  unsigned FeistelSh2 = 21;
+  unsigned FeistelSh3 = 25;
+  unsigned PairSh1 = 17;
+  unsigned PairSh2 = 29;
+  unsigned PairRot1 = 3;
+  unsigned PairRot2 = 5;
   uint64_t PermXor = 0;
   uint64_t PermMul = 1;
   uint64_t PermAdd = 0;
   uint64_t PermTConst = 5;
   uint64_t PermXor2 = 0;
   uint64_t PermStride = 1;
+  uint64_t PermStride2 = 1;
+  uint64_t PermAdd2 = 0;
 
-  uint64_t physIndex(uint64_t LogicalIdx) const {
+  static uint64_t feistelCorePow2(uint64_t Val, uint64_t K1, uint64_t K2,
+                                  uint64_t K3, uint64_t M1, uint64_t M2,
+                                  uint64_t M3, unsigned Bits, unsigned Sh1,
+                                  unsigned Sh2, unsigned Sh3) {
+    unsigned LowBits = (Bits + 1u) / 2u;
+    unsigned HighBits = Bits - LowBits;
+    uint64_t MaskL = (UINT64_C(1) << LowBits) - 1u;
+    uint64_t MaskH = (UINT64_C(1) << HighBits) - 1u;
+    uint64_t L0 = Val >> LowBits;
+    uint64_t R0 = Val & MaskL;
+    uint64_t T1 = (R0 ^ K1) * M1;
+    uint64_t F1 = ((T1 * T1) ^ (T1 >> Sh1)) & MaskH;
+    uint64_t L1 = L0 ^ F1;
+    uint64_t T2 = (L1 + K2) * M2;
+    uint64_t F2 = ((T2 * T2) ^ (T2 >> Sh2)) & MaskL;
+    uint64_t R2 = R0 ^ F2;
+    uint64_t T3 = (R2 ^ K3) * M3;
+    uint64_t F3 = ((T3 * T3) ^ (T3 >> Sh3)) & MaskH;
+    uint64_t L3 = L1 ^ F3;
+    return (L3 << LowBits) | R2;
+  }
+
+  uint64_t feistelIndex(uint64_t LogicalIdx) const {
     if (!HasPerm)
       return LogicalIdx;
     if (IsPow2) {
       uint64_t P1 = ((LogicalIdx ^ PermXor) * PermMul) + PermAdd;
       uint64_t P2 = (P1 + ((P1 * P1) | PermTConst)) ^ PermXor2;
-      return P2 & (ElemCount - 1);
+      uint64_t U = P2 & (ElemCount - 1);
+      if (FeistelBits >= 2u) {
+        uint64_t K1 = PermXor ^ PermTConst;
+        uint64_t K2 = PermAdd + PermXor2;
+        uint64_t K3 = PermXor2 ^ PermMul;
+        uint64_t M1 = PermMul;
+        uint64_t M2F = PermTConst;
+        uint64_t M3 = PermMul ^ (PermTConst << 1u);
+        return feistelCorePow2(U, K1, K2, K3, M1, M2F, M3, FeistelBits,
+                               FeistelSh1, FeistelSh2, FeistelSh3);
+      }
+      return U;
     }
-    return (LogicalIdx * PermStride + PermAdd) % ElemCount;
+    uint64_t A = (LogicalIdx * PermStride + PermAdd) % ElemCount;
+    if (!UseNonPow2Feistel)
+      return A;
+    uint64_t Prefix = UINT64_C(1) << FeistelBits;
+    uint64_t B = A;
+    if (A < Prefix) {
+      if (FeistelBits >= 2u) {
+        uint64_t K1 = PermStride ^ PermAdd;
+        uint64_t K2 = PermAdd * PermStride;
+        uint64_t K3 = PermStride + PermAdd;
+        uint64_t M1 = PermStride | UINT64_C(1);
+        uint64_t M2F = PermAdd | UINT64_C(1);
+        uint64_t M3 = (PermStride ^ (PermAdd << 1u)) | UINT64_C(1);
+        B = feistelCorePow2(A, K1, K2, K3, M1, M2F, M3, FeistelBits, FeistelSh1,
+                            FeistelSh2, FeistelSh3);
+      } else {
+        B = A ^ UINT64_C(1);
+      }
+    }
+    return (B * PermStride2 + PermAdd2) % ElemCount;
+  }
+
+  uint64_t scatterIndex(uint64_t SlotIdx) const {
+    if (!UseWhiteBoxPair)
+      return SlotIdx;
+    if (IsPow2)
+      return ((SlotIdx * PermTConst) ^ PermXor) & (ElemCount - 1);
+    return (SlotIdx * PermStride2 + PermAdd) % ElemCount;
+  }
+
+  uint64_t physIndex(uint64_t LogicalIdx) const {
+    return scatterIndex(feistelIndex(LogicalIdx));
+  }
+
+  std::pair<uint64_t, uint64_t> entanglePair(uint64_t X0, uint64_t Y0,
+                                             uint64_t PairK, unsigned ElemBits,
+                                             uint64_t MaskW) const {
+    uint64_t PairSeed = (PairK * M2) ^ Key.K0;
+    uint64_t PK1 = (PairSeed ^ (PairSeed >> PairSh1)) & MaskW;
+    uint64_t PK2 = ((PairSeed * M2) ^ (PairSeed >> PairSh2)) & MaskW;
+    uint64_t PM1 = QMul & MaskW;
+    uint64_t PM2 = (QMul ^ UINT64_C(2)) & MaskW;
+    uint64_t T1 = ((((Y0 ^ PK1) * PM1) & MaskW) ^ ((Y0 * Y0) & MaskW)) & MaskW;
+    uint64_t F1 = rotlW(T1, ElemBits, PairRot1, MaskW);
+    uint64_t X1 = (X0 ^ F1) & MaskW;
+    uint64_t T2 =
+        ((((((X1 + PK2) & MaskW) * PM2) & MaskW) ^ ((X1 * X1) & MaskW)) &
+         MaskW);
+    uint64_t G2 = rotlW(T2, ElemBits, PairRot2, MaskW);
+    uint64_t Y1 = (Y0 + G2) & MaskW;
+    return {X1, Y1};
   }
 
   uint64_t encodeElement(uint64_t Plain, uint64_t LogicalIdx, unsigned ElemBits,
@@ -617,10 +713,129 @@ static Value *emitArrayElementDecode(IRBuilder<NoFolder> &B, Value *OpaqueCipher
   }
 }
 
+static Value *emitFeistelCorePow2(IRBuilder<NoFolder> &B, Value *Val, Value *K1,
+                                  Value *K2, Value *K3, Value *M1, Value *M2,
+                                  Value *M3, unsigned Bits, unsigned Sh1,
+                                  unsigned Sh2, unsigned Sh3,
+                                  int64_t &Instructions) {
+  Type *I64 = Val->getType();
+  unsigned LowBits = (Bits + 1u) / 2u;
+  unsigned HighBits = Bits - LowBits;
+  uint64_t MaskL = (UINT64_C(1) << LowBits) - 1u;
+  uint64_t MaskH = (UINT64_C(1) << HighBits) - 1u;
+  Value *L0 = B.CreateLShr(Val, ConstantInt::get(I64, LowBits), "array.pf.l0");
+  Value *R0 = B.CreateAnd(Val, ConstantInt::get(I64, MaskL), "array.pf.r0");
+  // Round 1: L1 = L0 ^ F1(R0)
+  Value *T1a = B.CreateXor(R0, K1, "array.pf.t1a");
+  Value *T1 = B.CreateMul(T1a, M1, "array.pf.t1");
+  Value *T1Sq = B.CreateMul(T1, T1, "array.pf.q1");
+  Value *T1Sh = B.CreateLShr(T1, ConstantInt::get(I64, Sh1), "array.pf.s1");
+  Value *F1a = B.CreateXor(T1Sq, T1Sh, "array.pf.f1a");
+  Value *F1 = B.CreateAnd(F1a, ConstantInt::get(I64, MaskH), "array.pf.f1");
+  Value *L1 = B.CreateXor(L0, F1, "array.pf.l1");
+  // Round 2: R2 = R0 ^ F2(L1)
+  Value *T2a = B.CreateAdd(L1, K2, "array.pf.t2a");
+  Value *T2 = B.CreateMul(T2a, M2, "array.pf.t2");
+  Value *T2Sq = B.CreateMul(T2, T2, "array.pf.q2");
+  Value *T2Sh = B.CreateLShr(T2, ConstantInt::get(I64, Sh2), "array.pf.s2");
+  Value *F2a = B.CreateXor(T2Sq, T2Sh, "array.pf.f2a");
+  Value *F2 = B.CreateAnd(F2a, ConstantInt::get(I64, MaskL), "array.pf.f2");
+  Value *R2 = B.CreateXor(R0, F2, "array.pf.r2");
+  // Round 3: L3 = L1 ^ F3(R2)
+  Value *T3a = B.CreateXor(R2, K3, "array.pf.t3a");
+  Value *T3 = B.CreateMul(T3a, M3, "array.pf.t3");
+  Value *T3Sq = B.CreateMul(T3, T3, "array.pf.q3");
+  Value *T3Sh = B.CreateLShr(T3, ConstantInt::get(I64, Sh3), "array.pf.s3");
+  Value *F3a = B.CreateXor(T3Sq, T3Sh, "array.pf.f3a");
+  Value *F3 = B.CreateAnd(F3a, ConstantInt::get(I64, MaskH), "array.pf.f3");
+  Value *L3 = B.CreateXor(L1, F3, "array.pf.l3");
+  Value *L3Sh = B.CreateShl(L3, ConstantInt::get(I64, LowBits), "array.pf.l3s");
+  Value *Out = B.CreateOr(L3Sh, R2, "array.pf.out");
+  Instructions += 25;
+  return Out;
+}
+
+static Value *emitScatterIndex(IRBuilder<NoFolder> &B, Value *SlotIdx,
+                               const IndexedPlan &Plan, Value *PermXor,
+                               Value *PermTConst, Value *PermStride2,
+                               Value *PermAdd, int64_t &Instructions) {
+  Type *I64 = SlotIdx->getType();
+  if (!Plan.UseWhiteBoxPair)
+    return SlotIdx;
+  if (Plan.IsPow2) {
+    Value *M = B.CreateMul(SlotIdx, PermTConst, "array.wb.sm");
+    Value *X = B.CreateXor(M, PermXor, "array.wb.sx");
+    Value *Out =
+        B.CreateAnd(X, ConstantInt::get(I64, Plan.ElemCount - 1), "array.p.idx");
+    Instructions += 3;
+    return Out;
+  }
+  Value *M = B.CreateMul(SlotIdx, PermStride2, "array.wb.sm");
+  Value *A = B.CreateAdd(M, PermAdd, "array.wb.sa");
+  Value *Out =
+      B.CreateURem(A, ConstantInt::get(I64, Plan.ElemCount), "array.p.idx");
+  Instructions += 3;
+  return Out;
+}
+
+static Value *emitWhiteBoxPairUnmix(IRBuilder<NoFolder> &B, Value *OpaqueU,
+                                    Value *OpaqueM, Value *PairK,
+                                    Value *IsRight, Value *K0U, Value *M2U,
+                                    Value *QMulU, Type *ElemTy,
+                                    unsigned ElemBits, const IndexedPlan &Plan,
+                                    int64_t &Instructions) {
+  Type *I64 = PairK->getType();
+  Value *X1 = B.CreateSelect(IsRight, OpaqueM, OpaqueU, "array.wb.x1");
+  Value *Y1 = B.CreateSelect(IsRight, OpaqueU, OpaqueM, "array.wb.y1");
+  Value *PS0 = B.CreateMul(PairK, M2U, "array.wb.ps0");
+  Value *PS = B.CreateXor(PS0, K0U, "array.wb.ps");
+  Value *PSSh1 =
+      B.CreateLShr(PS, ConstantInt::get(I64, Plan.PairSh1), "array.wb.sh1");
+  Value *PK1_64 = B.CreateXor(PS, PSSh1, "array.wb.pk164");
+  Value *PSM = B.CreateMul(PS, M2U, "array.wb.psm");
+  Value *PSSh2 =
+      B.CreateLShr(PS, ConstantInt::get(I64, Plan.PairSh2), "array.wb.sh2");
+  Value *PK2_64 = B.CreateXor(PSM, PSSh2, "array.wb.pk264");
+  Value *PK1 = PK1_64;
+  Value *PK2 = PK2_64;
+  if (ElemBits < 64) {
+    PK1 = B.CreateTrunc(PK1_64, ElemTy, "array.wb.pk1");
+    PK2 = B.CreateTrunc(PK2_64, ElemTy, "array.wb.pk2");
+    Instructions += 2;
+  }
+  Value *PM2 = B.CreateXor(QMulU, ConstantInt::get(ElemTy, 2), "array.wb.pm2");
+  // Inverse Round 2 (additive Feistel): Y0 = Y1 - G2(X1)
+  Value *A2 = B.CreateAdd(X1, PK2, "array.wb.a2");
+  Value *M2v = B.CreateMul(A2, PM2, "array.wb.m2");
+  Value *Sq2 = B.CreateMul(X1, X1, "array.wb.sq2");
+  Value *T2 = B.CreateXor(M2v, Sq2, "array.wb.t2");
+  Value *G2L = B.CreateShl(T2, ConstantInt::get(ElemTy, Plan.PairRot2),
+                           "array.wb.g2l");
+  Value *G2R = B.CreateLShr(
+      T2, ConstantInt::get(ElemTy, ElemBits - Plan.PairRot2), "array.wb.g2r");
+  Value *G2 = B.CreateOr(G2L, G2R, "array.wb.g2");
+  Value *Y0 = B.CreateSub(Y1, G2, "array.wb.y0");
+  // Inverse Round 1 (XOR Feistel): X0 = X1 ^ F1(Y0)
+  Value *A1 = B.CreateXor(Y0, PK1, "array.wb.a1");
+  Value *M1v = B.CreateMul(A1, QMulU, "array.wb.m1");
+  Value *Sq1 = B.CreateMul(Y0, Y0, "array.wb.sq1");
+  Value *T1 = B.CreateXor(M1v, Sq1, "array.wb.t1");
+  Value *F1L = B.CreateShl(T1, ConstantInt::get(ElemTy, Plan.PairRot1),
+                           "array.wb.f1l");
+  Value *F1R = B.CreateLShr(
+      T1, ConstantInt::get(ElemTy, ElemBits - Plan.PairRot1), "array.wb.f1r");
+  Value *F1 = B.CreateOr(F1L, F1R, "array.wb.f1");
+  Value *X0 = B.CreateXor(X1, F1, "array.wb.x0");
+  Value *Out = B.CreateSelect(IsRight, Y0, X0, "array.wb.unmix");
+  Instructions += 27;
+  return Out;
+}
+
 IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
                               unsigned ElemBits, bool AllowPerm,
                               bool ForceModN = false,
-                              const IndexedPlan *SharedShape = nullptr) {
+                              const IndexedPlan *SharedShape = nullptr,
+                              bool AllowTargetK = true) {
   IndexedPlan P;
   P.Key = Key;
   P.ElemCount = ElemCount;
@@ -657,6 +872,13 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
     P.RotA = SharedShape->RotA;
     P.RotB = SharedShape->RotB;
     P.ElemCipherFamily = SharedShape->ElemCipherFamily;
+    P.FeistelSh1 = SharedShape->FeistelSh1;
+    P.FeistelSh2 = SharedShape->FeistelSh2;
+    P.FeistelSh3 = SharedShape->FeistelSh3;
+    P.PairSh1 = SharedShape->PairSh1;
+    P.PairSh2 = SharedShape->PairSh2;
+    P.PairRot1 = SharedShape->PairRot1;
+    P.PairRot2 = SharedShape->PairRot2;
   } else {
     for (unsigned I = 0; I != 10; ++I) {
       P.KeyShifts[I] = 11u + static_cast<unsigned>(
@@ -683,12 +905,33 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
         Half + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x55)) % Half);
     P.ElemCipherFamily =
         static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7306)) & UINT64_C(3));
+    P.FeistelSh1 =
+        13u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7401)) % 17u);
+    P.FeistelSh2 =
+        13u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7402)) % 17u);
+    P.FeistelSh3 =
+        13u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7403)) % 17u);
+    P.PairSh1 =
+        11u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7404)) % 19u);
+    P.PairSh2 =
+        15u + static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7405)) % 19u);
+    // Pick odd rotations so white-box pair unmixing crosses byte boundaries
+    // and never collides with fixed power-of-2 shift fingerprints (`<< 6`, `<< 16`).
+    unsigned HalfRots = std::max(1u, W / 2u);
+    P.PairRot1 =
+        1u + 2u * static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7406)) % HalfRots);
+    P.PairRot2 =
+        1u + 2u * static_cast<unsigned>(splitMix64(S ^ UINT64_C(0x7407)) % HalfRots);
+    if (HalfRots > 1u && P.PairRot2 == P.PairRot1)
+      P.PairRot2 = ((P.PairRot2 + 2u) % W);
   }
 
   if (AllowPerm && ElemCount >= 2) {
     P.HasPerm = true;
     P.IsPow2 = !ForceModN && ((ElemCount & (ElemCount - 1)) == 0);
     if (P.IsPow2) {
+      P.FeistelBits = static_cast<unsigned>(llvm::Log2_64(ElemCount));
+      P.UseWhiteBoxPair = AllowTargetK && ElemCount >= 4;
       uint64_t IdxMask = ElemCount - 1;
       P.PermXor = splitMix64(S ^ UINT64_C(0x11)) & IdxMask;
       if (P.PermXor == 0)
@@ -699,13 +942,14 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
       P.PermAdd = splitMix64(S ^ UINT64_C(0x33)) & IdxMask;
       if (P.PermAdd == 0)
         P.PermAdd = 1;
-      // Klimov-Shamir T-function constant: C == 5 or 7 (mod 8) guarantees both
-      // provable bijectivity and maximal single-cycle mixing mod 2^k for all k >= 1.
+      // Klimov-Shamir T-function constant: C == 7 (mod 8) guarantees both
+      // maximal single-cycle mixing mod 2^k AND (C & 3) == 3 != 1 so outer
+      // white-box scatter `u * C` never places paired cells adjacent mod 2^k.
       uint64_t TLow =
-          (splitMix64(S ^ UINT64_C(0x4445)) & UINT64_C(1)) ? UINT64_C(5)
-                                                           : UINT64_C(7);
+          (splitMix64(S ^ UINT64_C(0x4445)) & UINT64_C(1)) ? UINT64_C(7)
+                                                           : UINT64_C(15);
       P.PermTConst =
-          (splitMix64(S ^ UINT64_C(0x4444)) & ~UINT64_C(7)) | TLow;
+          (splitMix64(S ^ UINT64_C(0x4444)) & ~UINT64_C(15)) | TLow;
       P.PermXor2 = splitMix64(S ^ UINT64_C(0x5555));
       // Populate upper bits above IdxMask with independent 64-bit noise so
       // blinded permutation constants never leak upper bits of the key state.
@@ -714,10 +958,8 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
       P.PermMul |= splitMix64(S ^ UINT64_C(0x2222)) & HiMask;
       P.PermAdd |= splitMix64(S ^ UINT64_C(0x3333)) & HiMask;
       // Guarantee logical index 0 never stays at physical index 0.
-      uint64_t P1_0 = (P.PermXor * P.PermMul) + P.PermAdd;
-      uint64_t P2_0 = (P1_0 + ((P1_0 * P1_0) | P.PermTConst)) ^ P.PermXor2;
-      if ((P2_0 & IdxMask) == 0)
-        P.PermXor2 ^= UINT64_C(1);
+      for (unsigned Try = 0; Try < 16 && P.physIndex(0) == 0; ++Try)
+        P.PermXor2 ^= (UINT64_C(1) << (Try & 7u));
     } else {
       uint64_t Start = (splitMix64(S ^ UINT64_C(0x22)) % (ElemCount - 1)) + 1;
       uint64_t Stride = 1;
@@ -732,6 +974,29 @@ IndexedPlan deriveIndexedPlan(const IndexedKey &Key, uint64_t ElemCount,
       }
       P.PermStride = Stride;
       P.PermAdd = (splitMix64(S ^ UINT64_C(0x33)) % (ElemCount - 1)) + 1;
+      if (AllowTargetK && ElemCount >= 3) {
+        P.UseNonPow2Feistel = true;
+        P.FeistelBits = static_cast<unsigned>(llvm::Log2_64(ElemCount));
+        P.UseWhiteBoxPair = ElemCount >= 4;
+        uint64_t Start2 =
+            (splitMix64(S ^ UINT64_C(0x2222)) % (ElemCount - 1)) + 1;
+        uint64_t Stride2 = Stride;
+        for (uint64_t Off = 0; Off != ElemCount - 1; ++Off) {
+          uint64_t Cand = ((Start2 - 1 + Off) % (ElemCount - 1)) + 1;
+          if (ElemCount >= 3 && Cand == 1)
+            continue;
+          if (std::gcd(Cand, ElemCount) == 1) {
+            Stride2 = Cand;
+            if (Cand != Stride)
+              break;
+          }
+        }
+        P.PermStride2 = Stride2;
+        P.PermAdd2 =
+            (splitMix64(S ^ UINT64_C(0x3333)) % (ElemCount - 1)) + 1;
+        if (ElemCount >= 3 && P.PermAdd2 == P.PermAdd)
+          P.PermAdd2 = (P.PermAdd2 % (ElemCount - 1)) + 1;
+      }
     }
   }
   return P;
@@ -807,11 +1072,12 @@ bool extractElementIndex(Value *Ptr, GlobalVariable &G, const DataLayout &D,
 Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
                              const IndexedKey &Key, bool AllowPerm,
                              bool ForceModN = false,
-                             const IndexedPlan *SharedShape = nullptr) {
+                             const IndexedPlan *SharedShape = nullptr,
+                             bool AllowTargetK = true) {
   if (auto *S = dyn_cast<StructType>(C->getType())) {
     Constant *Inner = encodeIndexedArray(C->getAggregateElement(0u), ElemBits,
                                          Key, AllowPerm, ForceModN,
-                                         SharedShape);
+                                         SharedShape, AllowTargetK);
     return ConstantStruct::get(S, {Inner});
   }
   auto *A = cast<ArrayType>(C->getType());
@@ -824,8 +1090,8 @@ Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
     uint64_t TotalBytes = A->getNumElements();
     uint64_t Count = TotalBytes / ElemBytes;
     IndexedPlan Plan = deriveIndexedPlan(Key, Count, ElemBits, AllowPerm,
-                                         ForceModN, SharedShape);
-    SmallVector<uint8_t, 64> OutBytes(static_cast<size_t>(TotalBytes), 0);
+                                         ForceModN, SharedShape, AllowTargetK);
+    SmallVector<uint64_t, 64> SlotCiphers(static_cast<size_t>(Count), 0);
     for (uint64_t I = 0; I != Count; ++I) {
       uint64_t Plain = 0;
       for (unsigned BIdx = 0; BIdx != ElemBytes; ++BIdx) {
@@ -834,7 +1100,28 @@ Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
         Plain |= (ByteC->getZExtValue() & UINT64_C(0xFF)) << (8u * BIdx);
       }
       uint64_t Enc = Plan.encodeElement(Plain & MaskW, I, ElemBits, MaskW);
-      uint64_t Phys = Plan.physIndex(I);
+      SlotCiphers[static_cast<size_t>(Plan.feistelIndex(I))] = Enc;
+    }
+    SmallVector<uint64_t, 64> PhysCiphers(static_cast<size_t>(Count), 0);
+    if (Plan.UseWhiteBoxPair) {
+      uint64_t EvenLimit = Count & ~UINT64_C(1);
+      for (uint64_t K = 0; K * 2 < EvenLimit; ++K) {
+        auto [X1, Y1] = Plan.entanglePair(
+            SlotCiphers[static_cast<size_t>(2 * K)],
+            SlotCiphers[static_cast<size_t>(2 * K + 1)], K, ElemBits, MaskW);
+        PhysCiphers[static_cast<size_t>(Plan.scatterIndex(2 * K))] = X1;
+        PhysCiphers[static_cast<size_t>(Plan.scatterIndex(2 * K + 1))] = Y1;
+      }
+      if (EvenLimit < Count) {
+        PhysCiphers[static_cast<size_t>(Plan.scatterIndex(EvenLimit))] =
+            SlotCiphers[static_cast<size_t>(EvenLimit)];
+      }
+    } else {
+      PhysCiphers = SlotCiphers;
+    }
+    SmallVector<uint8_t, 64> OutBytes(static_cast<size_t>(TotalBytes), 0);
+    for (uint64_t Phys = 0; Phys != Count; ++Phys) {
+      uint64_t Enc = PhysCiphers[static_cast<size_t>(Phys)];
       for (unsigned BIdx = 0; BIdx != ElemBytes; ++BIdx) {
         OutBytes[static_cast<size_t>(Phys * ElemBytes + BIdx)] =
             static_cast<uint8_t>((Enc >> (8u * BIdx)) & UINT64_C(0xFF));
@@ -844,16 +1131,36 @@ Constant *encodeIndexedArray(Constant *C, unsigned ElemBits,
   }
   uint64_t Count = A->getNumElements();
   IndexedPlan Plan = deriveIndexedPlan(Key, Count, ElemBits, AllowPerm,
-                                       ForceModN, SharedShape);
-  SmallVector<Constant *, 16> Elements(Count, nullptr);
+                                       ForceModN, SharedShape, AllowTargetK);
+  SmallVector<uint64_t, 64> SlotCiphers(static_cast<size_t>(Count), 0);
   for (uint64_t I = 0; I != Count; ++I) {
     auto *CI =
         cast<ConstantInt>(C->getAggregateElement(static_cast<unsigned>(I)));
     uint64_t Plain = CI->getZExtValue() & MaskW;
     uint64_t Enc = Plan.encodeElement(Plain, I, ElemBits, MaskW);
-    uint64_t Phys = Plan.physIndex(I);
-    Elements[Phys] = ConstantInt::get(CI->getType(), Enc);
+    SlotCiphers[static_cast<size_t>(Plan.feistelIndex(I))] = Enc;
   }
+  SmallVector<uint64_t, 64> PhysCiphers(static_cast<size_t>(Count), 0);
+  if (Plan.UseWhiteBoxPair) {
+    uint64_t EvenLimit = Count & ~UINT64_C(1);
+    for (uint64_t K = 0; K * 2 < EvenLimit; ++K) {
+      auto [X1, Y1] = Plan.entanglePair(
+          SlotCiphers[static_cast<size_t>(2 * K)],
+          SlotCiphers[static_cast<size_t>(2 * K + 1)], K, ElemBits, MaskW);
+      PhysCiphers[static_cast<size_t>(Plan.scatterIndex(2 * K))] = X1;
+      PhysCiphers[static_cast<size_t>(Plan.scatterIndex(2 * K + 1))] = Y1;
+    }
+    if (EvenLimit < Count) {
+      PhysCiphers[static_cast<size_t>(Plan.scatterIndex(EvenLimit))] =
+          SlotCiphers[static_cast<size_t>(EvenLimit)];
+    }
+  } else {
+    PhysCiphers = SlotCiphers;
+  }
+  SmallVector<Constant *, 16> Elements(Count, nullptr);
+  Type *ElemTy = A->getElementType();
+  for (uint64_t Phys = 0; Phys != Count; ++Phys)
+    Elements[Phys] = ConstantInt::get(ElemTy, PhysCiphers[static_cast<size_t>(Phys)]);
   return ConstantArray::get(A, Elements);
 }
 
@@ -2906,7 +3213,7 @@ struct Policy {
       uint64_t FuseExtra = 0;
       Function *F = Entry.Load->getFunction();
       canFuseNodeUsers(Entry.Load, FuseExtra, &getDT(F), &getLI(F), &PhiSet);
-      uint64_t Charge = 40 + 3 * Entry.VarTerms.size() +
+      uint64_t Charge = 72 + 3 * Entry.VarTerms.size() +
                         (isa<SelectInst>(Entry.Base) ? 1 : 0) + FuseExtra;
       PendingGrowth[F] += Charge;
       Growth += Charge;
@@ -3073,7 +3380,7 @@ struct Policy {
           Function *F = Entry.Load->getFunction();
           canFuseNodeUsers(Entry.Load, FuseExtra, &getDT(F), &getLI(F), &PhiSet);
           uint64_t Hoist = HoistedFns.insert(F).second ? (HasPerm ? 96 : 72) : 0;
-          uint64_t PermCost = HasPerm ? 19 : 0;
+          uint64_t PermCost = HasPerm ? (ElemCount >= 4 ? 76 : 24) : 0;
           uint64_t Extra =
               Hoist + 45 + PermCost + 3 * Entry.VarTerms.size() + FuseExtra;
           IndexedPending[F] += Extra;
@@ -3095,8 +3402,8 @@ struct Policy {
         }
       }
     }
-    uint64_t MaxModG = UseIndexed ? IndexedModuleGrowth : ModuleGrowth;
-    uint64_t MaxFnG = UseIndexed ? IndexedFunctionGrowth : FunctionGrowth;
+    uint64_t MaxModG = WantIndexed ? IndexedModuleGrowth : ModuleGrowth;
+    uint64_t MaxFnG = WantIndexed ? IndexedFunctionGrowth : FunctionGrowth;
     if (Used[1] == ArrayLimit || Used[2] + Bytes > ModuleBytes ||
         Used[3] + Loads.size() > ModuleLoads ||
         Used[4] + Copies.size() + CallSites.size() > ModuleCopies ||
@@ -3395,9 +3702,6 @@ struct Policy {
     Type *I64 = Type::getInt64Ty(C);
     Type *ElemTy = Type::getIntNTy(C, IndexedElemBits);
     unsigned ElemBytes = IndexedElemBits / 8;
-    uint64_t MaskW = (IndexedElemBits == 64)
-                         ? ~UINT64_C(0)
-                         : ((UINT64_C(1) << IndexedElemBits) - 1);
     IndexedPlan Plan =
         deriveIndexedPlan(Key, IndexedElemCount, IndexedElemBits,
                           /*AllowPerm=*/true);
@@ -3438,8 +3742,10 @@ struct Policy {
       Value *PermTConst = nullptr;
       Value *PermXor2 = nullptr;
       Value *PermStride = nullptr;
+      Value *PermStride2 = nullptr;
+      Value *PermAdd2 = nullptr;
       Value *CallMask = nullptr;
-      uint64_t SlotMul[12] = {};
+      uint64_t SlotMul[14] = {};
     };
     DenseMap<Function *, FnBlindKeys> HoistedKeys;
 
@@ -3628,6 +3934,18 @@ struct Policy {
                                      MixBase ^ UINT64_C(0x76), "array.perm.s");
           FK.PermAdd = UnblindKey(St7, Plan.PermAdd, S7,
                                   MixBase ^ UINT64_C(0x87), "array.perm.a");
+          if (Plan.UseNonPow2Feistel) {
+            uint64_t S8 = AdvanceRef(S7, Plan.KeyShifts[7]);
+            uint64_t S9 = AdvanceRef(S8, Plan.KeyShifts[8]);
+            Value *St8 = StepState(St7, Plan.KeyShifts[7]);
+            Value *St9 = StepState(St8, Plan.KeyShifts[8]);
+            FK.PermStride2 =
+                UnblindKey(St8, Plan.PermStride2, S8, MixBase ^ UINT64_C(0x98),
+                           "array.perm.s2");
+            FK.PermAdd2 =
+                UnblindKey(St9, Plan.PermAdd2, S9, MixBase ^ UINT64_C(0xa9),
+                           "array.perm.a2");
+          }
         }
       }
       // Per-call argument-derived dynamic stack-spill mask: masks every
@@ -3732,6 +4050,8 @@ struct Policy {
           MaskSlot(FK.PermTConst, 9);
           MaskSlot(FK.PermXor2, 10);
           MaskSlot(FK.PermStride, 11);
+          MaskSlot(FK.PermStride2, 12);
+          MaskSlot(FK.PermAdd2, 13);
         }
       }
       HoistedKeys[F] = FK;
@@ -3793,44 +4113,179 @@ struct Policy {
       };
 
       LoadInst *Cipher = nullptr;
+      Value *OpaqueCipher = nullptr;
+      Value *K0U = UnmaskFK(FK.K0, 0);
+      Value *M2U = UnmaskFK(FK.M2, 2);
+      Value *QMulU = UnmaskFK(FK.QMul, 5);
       if (Plan.HasPerm) {
-        Value *PhysIdx = nullptr;
+        Value *PermXorU = Plan.IsPow2 ? UnmaskFK(FK.PermXor, 6) : nullptr;
+        Value *PermMulU = Plan.IsPow2 ? UnmaskFK(FK.PermMul, 7) : nullptr;
+        Value *PermAddU = UnmaskFK(FK.PermAdd, 8);
+        Value *PermTCU = Plan.IsPow2 ? UnmaskFK(FK.PermTConst, 9) : nullptr;
+        Value *PermX2U = Plan.IsPow2 ? UnmaskFK(FK.PermXor2, 10) : nullptr;
+        Value *PermStrideU = !Plan.IsPow2 ? UnmaskFK(FK.PermStride, 11) : nullptr;
+        Value *PermStride2U =
+            (!Plan.IsPow2 && Plan.UseNonPow2Feistel)
+                ? UnmaskFK(FK.PermStride2, 12)
+                : nullptr;
+        Value *PermAdd2U =
+            (!Plan.IsPow2 && Plan.UseNonPow2Feistel)
+                ? UnmaskFK(FK.PermAdd2, 13)
+                : nullptr;
+
+        Value *SlotIdx = nullptr;
         if (Plan.IsPow2) {
-          Value *PX = B.CreateXor(IdxVal, UnmaskFK(FK.PermXor, 6), "array.p.xor");
-          Value *PM = B.CreateMul(PX, UnmaskFK(FK.PermMul, 7), "array.p.mul");
-          Value *P1 = B.CreateAdd(PM, UnmaskFK(FK.PermAdd, 8), "array.p.add");
+          Value *PX = B.CreateXor(IdxVal, PermXorU, "array.p.xor");
+          Value *PM = B.CreateMul(PX, PermMulU, "array.p.mul");
+          Value *P1 = B.CreateAdd(PM, PermAddU, "array.p.add");
           Value *P1Sq = B.CreateMul(P1, P1, "array.p.sq");
-          Value *PT = B.CreateOr(P1Sq, UnmaskFK(FK.PermTConst, 9), "array.p.tc");
+          Value *PT = B.CreateOr(P1Sq, PermTCU, "array.p.tc");
           Value *P2A = B.CreateAdd(P1, PT, "array.p.t2");
-          Value *P2 = B.CreateXor(P2A, UnmaskFK(FK.PermXor2, 10), "array.p.x2");
-          PhysIdx = B.CreateAnd(P2, ConstantInt::get(I64, Plan.ElemCount - 1),
-                                "array.p.idx");
+          Value *P2 = B.CreateXor(P2A, PermX2U, "array.p.x2");
+          SlotIdx = B.CreateAnd(P2, ConstantInt::get(I64, Plan.ElemCount - 1),
+                                Plan.FeistelBits >= 2u ? "array.p.u0"
+                                                       : "array.p.idx");
           Instructions += 8;
+          if (Plan.FeistelBits >= 2u) {
+            Value *K1F = B.CreateXor(PermXorU, PermTCU, "array.pf.k1");
+            Value *K2F = B.CreateAdd(PermAddU, PermX2U, "array.pf.k2");
+            Value *K3F = B.CreateXor(PermX2U, PermMulU, "array.pf.k3");
+            Value *TCSh = B.CreateShl(PermTCU, ConstantInt::get(I64, 1),
+                                      "array.pf.m3s");
+            Value *M3F = B.CreateXor(PermMulU, TCSh, "array.pf.m3");
+            Instructions += 5;
+            SlotIdx = emitFeistelCorePow2(
+                B, SlotIdx, K1F, K2F, K3F, PermMulU, PermTCU, M3F,
+                Plan.FeistelBits, Plan.FeistelSh1, Plan.FeistelSh2,
+                Plan.FeistelSh3, Instructions);
+          }
         } else {
-          Value *PM = B.CreateMul(IdxVal, UnmaskFK(FK.PermStride, 11), "array.p.mul");
-          Value *PA = B.CreateAdd(PM, UnmaskFK(FK.PermAdd, 8), "array.p.add");
-          PhysIdx = B.CreateURem(PA, ConstantInt::get(I64, Plan.ElemCount),
-                                 "array.p.idx");
+          Value *PM = B.CreateMul(IdxVal, PermStrideU, "array.p.mul");
+          Value *PA = B.CreateAdd(PM, PermAddU, "array.p.add");
+          Value *A = B.CreateURem(PA, ConstantInt::get(I64, Plan.ElemCount),
+                                  Plan.UseNonPow2Feistel ? "array.p.a0"
+                                                         : "array.p.idx");
           Instructions += 3;
+          SlotIdx = A;
+          if (Plan.UseNonPow2Feistel) {
+            uint64_t Prefix = UINT64_C(1) << Plan.FeistelBits;
+            Value *InPref = B.CreateICmpULT(
+                A, ConstantInt::get(I64, Prefix), "array.pf.in");
+            Value *Mixed = nullptr;
+            if (Plan.FeistelBits >= 2u) {
+              Value *K1F = B.CreateXor(PermStrideU, PermAddU, "array.pf.k1");
+              Value *K2F = B.CreateMul(PermAddU, PermStrideU, "array.pf.k2");
+              Value *K3F = B.CreateAdd(PermStrideU, PermAddU, "array.pf.k3");
+              Value *M1F = B.CreateOr(PermStrideU, ConstantInt::get(I64, 1),
+                                      "array.pf.m1");
+              Value *M2F = B.CreateOr(PermAddU, ConstantInt::get(I64, 1),
+                                      "array.pf.m2");
+              Value *AddSh = B.CreateShl(PermAddU, ConstantInt::get(I64, 1),
+                                         "array.pf.m3s");
+              Value *M3x = B.CreateXor(PermStrideU, AddSh, "array.pf.m3x");
+              Value *M3F =
+                  B.CreateOr(M3x, ConstantInt::get(I64, 1), "array.pf.m3");
+              Instructions += 8;
+              Mixed = emitFeistelCorePow2(
+                  B, A, K1F, K2F, K3F, M1F, M2F, M3F, Plan.FeistelBits,
+                  Plan.FeistelSh1, Plan.FeistelSh2, Plan.FeistelSh3,
+                  Instructions);
+            } else {
+              Mixed = B.CreateXor(A, ConstantInt::get(I64, 1), "array.pf.sw");
+              ++Instructions;
+            }
+            Value *BVal = B.CreateSelect(InPref, Mixed, A, "array.pf.b");
+            Value *BM = B.CreateMul(BVal, PermStride2U, "array.p.mul2");
+            Value *BA = B.CreateAdd(BM, PermAdd2U, "array.p.add2");
+            SlotIdx = B.CreateURem(BA, ConstantInt::get(I64, Plan.ElemCount),
+                                   Plan.UseWhiteBoxPair ? "array.p.u0"
+                                                        : "array.p.idx");
+            Instructions += 5;
+          }
         }
-        Value *PermPtr = nullptr;
-        if (IndexedByteBacked) {
-          PermPtr = B.CreateInBoundsGEP(ElemTy, Global, {PhysIdx}, "array.p.ptr");
-        } else if (WrappedStruct) {
-          PermPtr = B.CreateInBoundsGEP(
-              Global->getValueType(), Global,
-              {ConstantInt::get(I32, 0), ConstantInt::get(I32, 0), PhysIdx},
-              "array.p.ptr");
+
+        auto MakeElemPtr = [&](Value *PIdx, const char *Name) -> Value * {
+          ++Instructions;
+          if (IndexedByteBacked)
+            return B.CreateInBoundsGEP(ElemTy, Global, {PIdx}, Name);
+          if (WrappedStruct)
+            return B.CreateInBoundsGEP(
+                Global->getValueType(), Global,
+                {ConstantInt::get(I32, 0), ConstantInt::get(I32, 0), PIdx},
+                Name);
+          return B.CreateInBoundsGEP(Global->getValueType(), Global,
+                                     {ConstantInt::get(I64, 0), PIdx}, Name);
+        };
+
+        if (Plan.UseWhiteBoxPair) {
+          uint64_t EvenLimit = Plan.ElemCount & ~UINT64_C(1);
+          bool HasOddTail = EvenLimit < Plan.ElemCount;
+          Value *PairK =
+              B.CreateLShr(SlotIdx, ConstantInt::get(I64, 1), "array.wb.pk");
+          Value *SideBit =
+              B.CreateAnd(SlotIdx, ConstantInt::get(I64, 1), "array.wb.sb");
+          Value *IsRight = B.CreateICmpNE(
+              SideBit, ConstantInt::get(I64, 0), "array.wb.side");
+          Value *UMateRaw =
+              B.CreateXor(SlotIdx, ConstantInt::get(I64, 1), "array.wb.mr");
+          Instructions += 4;
+          Value *IsTail = nullptr;
+          Value *UMate = UMateRaw;
+          if (HasOddTail) {
+            IsTail = B.CreateICmpEQ(SlotIdx, ConstantInt::get(I64, EvenLimit),
+                                    "array.wb.tail");
+            UMate = B.CreateSelect(IsTail, SlotIdx, UMateRaw, "array.wb.mate");
+            Instructions += 2;
+          }
+          Value *PhysU = emitScatterIndex(B, SlotIdx, Plan, PermXorU, PermTCU,
+                                          PermStride2U, PermAddU, Instructions);
+          Value *PhysM = emitScatterIndex(B, UMate, Plan, PermXorU, PermTCU,
+                                          PermStride2U, PermAddU, Instructions);
+          Value *PtrU = MakeElemPtr(PhysU, "array.p.ptr");
+          Value *PtrM = MakeElemPtr(PhysM, "array.wb.mptr");
+          Cipher = B.CreateAlignedLoad(ElemTy, PtrU, PermAlign, "array.cipher");
+          Cipher->copyMetadata(*L);
+          Cipher->setMetadata(LLVMContext::MD_range, nullptr);
+          Cipher->setMetadata(Marker, Scalar);
+          LoadInst *MateLoad =
+              B.CreateAlignedLoad(ElemTy, PtrM, PermAlign, "array.wb.mcipher");
+          MateLoad->copyMetadata(*L);
+          MateLoad->setMetadata(LLVMContext::MD_range, nullptr);
+          MateLoad->setMetadata(Marker, Scalar);
+          ++Instructions;
+          LLVMValueRef RawOpU = Barrier(Opaque, wrap(L), wrap(Cipher));
+          if (!RawOpU)
+            return false;
+          auto *OpU = cast<Instruction>(unwrap(RawOpU));
+          OpU->setDebugLoc(L->getDebugLoc());
+          LLVMValueRef RawOpM = Barrier(Opaque, wrap(L), wrap(MateLoad));
+          if (!RawOpM)
+            return false;
+          auto *OpM = cast<Instruction>(unwrap(RawOpM));
+          OpM->setDebugLoc(L->getDebugLoc());
+          Instructions += 2;
+          Value *Unmixed = emitWhiteBoxPairUnmix(
+              B, OpU, OpM, PairK, IsRight, K0U, M2U, QMulU, ElemTy,
+              IndexedElemBits, Plan, Instructions);
+          if (HasOddTail) {
+            Unmixed = B.CreateSelect(IsTail, OpU, Unmixed, "array.wb.fin");
+            ++Instructions;
+          }
+          LLVMValueRef RawOpFin = Barrier(Opaque, wrap(L), wrap(Unmixed));
+          if (!RawOpFin)
+            return false;
+          auto *OpFin = cast<Instruction>(unwrap(RawOpFin));
+          OpFin->setDebugLoc(L->getDebugLoc());
+          ++Instructions;
+          OpaqueCipher = OpFin;
         } else {
-          PermPtr = B.CreateInBoundsGEP(
-              Global->getValueType(), Global,
-              {ConstantInt::get(I64, 0), PhysIdx}, "array.p.ptr");
+          Value *PermPtr = MakeElemPtr(SlotIdx, "array.p.ptr");
+          Cipher =
+              B.CreateAlignedLoad(ElemTy, PermPtr, PermAlign, "array.cipher");
+          Cipher->copyMetadata(*L);
+          Cipher->setMetadata(LLVMContext::MD_range, nullptr);
+          Cipher->setMetadata(Marker, Scalar);
         }
-        ++Instructions;
-        Cipher = B.CreateAlignedLoad(ElemTy, PermPtr, PermAlign, "array.cipher");
-        Cipher->copyMetadata(*L);
-        Cipher->setMetadata(LLVMContext::MD_range, nullptr);
-        Cipher->setMetadata(Marker, Scalar);
       } else {
         Cipher = cast<LoadInst>(L->clone());
         B.Insert(Cipher, "array.cipher");
@@ -3838,18 +4293,20 @@ struct Policy {
         Cipher->setMetadata(Marker, Scalar);
       }
 
-      LLVMValueRef RawOpaque = Barrier(Opaque, wrap(L), wrap(Cipher));
-      if (!RawOpaque)
-        return false;
-      auto *OpaqueCipher = cast<Instruction>(unwrap(RawOpaque));
-      OpaqueCipher->setDebugLoc(L->getDebugLoc());
-      ++Instructions;
+      if (!OpaqueCipher) {
+        LLVMValueRef RawOpaque = Barrier(Opaque, wrap(L), wrap(Cipher));
+        if (!RawOpaque)
+          return false;
+        auto *OpInst = cast<Instruction>(unwrap(RawOpaque));
+        OpInst->setDebugLoc(L->getDebugLoc());
+        ++Instructions;
+        OpaqueCipher = OpInst;
+      }
 
       // 3-share quadratic-mixed keystream with per-array seeded shifts +
       // 2-round rotated shift-quadratic bijection over logical IdxVal.
-      Value *M2U = UnmaskFK(FK.M2, 2);
       Value *IdxK1 = B.CreateMul(IdxVal, UnmaskFK(FK.K1, 1), "array.ks.mul");
-      Value *State0 = B.CreateAdd(UnmaskFK(FK.K0, 0), IdxK1, "array.ks.st");
+      Value *State0 = B.CreateAdd(K0U, IdxK1, "array.ks.st");
       Value *Shr0 =
           B.CreateLShr(State0, ConstantInt::get(I64, Plan.KsSh0), "array.ks.s0");
       Value *X0 = B.CreateXor(State0, Shr0, "array.ks.x0");
@@ -3884,7 +4341,7 @@ struct Policy {
       }
 
       Value *S0 = emitArrayElementDecode(
-          B, OpaqueCipher, XMask3, Bias, UnmaskFK(FK.QMul, 5),
+          B, OpaqueCipher, XMask3, Bias, QMulU,
           UnmaskFK(FK.MulInv, 4), ElemTy, IndexedElemBits, Plan.RotV,
           Plan.ElemCipherFamily, Instructions);
       LoadShares[L] = ShareTriple{S0, XMask1, XMask2, Bias, Plan.RotA, Plan.RotB};
@@ -4003,8 +4460,10 @@ struct Policy {
     }
     bool ForceModN = AllPermOk && !AllSamePow2;
 
+    const bool AllowGroupTargetK = AllPermOk && AllSamePow2 && FirstCount >= 4;
     IndexedPlan GroupRefPlan = deriveIndexedPlan(
-        Keys[0], GroupCounts[0], IndexedElemBits, AllPermOk, ForceModN);
+        Keys[0], GroupCounts[0], IndexedElemBits, AllPermOk, ForceModN,
+        /*SharedShape=*/nullptr, AllowGroupTargetK);
 
     SmallSetVector<PHINode *, 8> FusiblePhis;
     collectFusiblePhis(
@@ -4033,7 +4492,8 @@ struct Policy {
     for (size_t I = 0; I != GroupGlobals.size(); ++I) {
       const IndexedKey &K = Keys[I];
       IndexedPlan P = deriveIndexedPlan(K, GroupCounts[I], IndexedElemBits,
-                                        AllPermOk, ForceModN, &GroupRefPlan);
+                                        AllPermOk, ForceModN, &GroupRefPlan,
+                                        AllowGroupTargetK);
       uint64_t S0 = P.Root;
       uint64_t S1 = advanceKeyState(S0, P.KeyMul, P.KeyQuad,
                                     GroupRefPlan.KeyShifts[0],
@@ -4437,8 +4897,9 @@ struct Policy {
         IdxVal = ConstantInt::get(I64, 0);
 
       LoadInst *Cipher = nullptr;
+      Value *OpaqueCipher = nullptr;
       if (AllPermOk) {
-        Value *PhysIdx = nullptr;
+        Value *SlotIdx = nullptr;
         if (AllSamePow2) {
           Value *PX = B.CreateXor(IdxVal, UK.PermXor, "array.p.xor");
           Value *PM = B.CreateMul(PX, UK.PermMul, "array.p.mul");
@@ -4447,23 +4908,93 @@ struct Policy {
           Value *PT = B.CreateOr(P1Sq, UK.PermTConst, "array.p.tc");
           Value *P2A = B.CreateAdd(P1, PT, "array.p.t2");
           Value *P2 = B.CreateXor(P2A, UK.PermXor2, "array.p.x2");
-          PhysIdx = B.CreateAnd(P2, ConstantInt::get(I64, FirstCount - 1),
-                                "array.p.idx");
+          SlotIdx = B.CreateAnd(
+              P2, ConstantInt::get(I64, FirstCount - 1),
+              GroupRefPlan.FeistelBits >= 2u ? "array.p.u0" : "array.p.idx");
           Instructions += 8;
+          if (GroupRefPlan.FeistelBits >= 2u) {
+            Value *K1F =
+                B.CreateXor(UK.PermXor, UK.PermTConst, "array.pf.k1");
+            Value *K2F = B.CreateAdd(UK.PermAdd, UK.PermXor2, "array.pf.k2");
+            Value *K3F = B.CreateXor(UK.PermXor2, UK.PermMul, "array.pf.k3");
+            Value *TCSh = B.CreateShl(UK.PermTConst, ConstantInt::get(I64, 1),
+                                      "array.pf.m3s");
+            Value *M3F = B.CreateXor(UK.PermMul, TCSh, "array.pf.m3");
+            Instructions += 5;
+            SlotIdx = emitFeistelCorePow2(
+                B, SlotIdx, K1F, K2F, K3F, UK.PermMul, UK.PermTConst, M3F,
+                GroupRefPlan.FeistelBits, GroupRefPlan.FeistelSh1,
+                GroupRefPlan.FeistelSh2, GroupRefPlan.FeistelSh3, Instructions);
+          }
         } else {
           Value *PM = B.CreateMul(IdxVal, UK.PermStride, "array.p.mul");
           Value *PA = B.CreateAdd(PM, UK.PermAdd, "array.p.add");
-          PhysIdx = B.CreateURem(PA, UK.ElemCount, "array.p.idx");
+          SlotIdx = B.CreateURem(PA, UK.ElemCount, "array.p.idx");
           Instructions += 3;
         }
-        Value *PermPtr =
-            B.CreateInBoundsGEP(ElemTy, UK.BasePtr, PhysIdx, "array.p.ptr");
-        ++Instructions;
-        Cipher =
-            B.CreateAlignedLoad(ElemTy, PermPtr, GroupPermAlign, "array.cipher");
-        Cipher->copyMetadata(*L);
-        Cipher->setMetadata(LLVMContext::MD_range, nullptr);
-        Cipher->setMetadata(Marker, Scalar);
+        if (GroupRefPlan.UseWhiteBoxPair) {
+          Value *PairK =
+              B.CreateLShr(SlotIdx, ConstantInt::get(I64, 1), "array.wb.pk");
+          Value *SideBit =
+              B.CreateAnd(SlotIdx, ConstantInt::get(I64, 1), "array.wb.sb");
+          Value *IsRight = B.CreateICmpNE(
+              SideBit, ConstantInt::get(I64, 0), "array.wb.side");
+          Value *UMate =
+              B.CreateXor(SlotIdx, ConstantInt::get(I64, 1), "array.wb.mate");
+          Instructions += 4;
+          Value *PhysU = emitScatterIndex(B, SlotIdx, GroupRefPlan, UK.PermXor,
+                                          UK.PermTConst, nullptr, UK.PermAdd,
+                                          Instructions);
+          Value *PhysM = emitScatterIndex(B, UMate, GroupRefPlan, UK.PermXor,
+                                          UK.PermTConst, nullptr, UK.PermAdd,
+                                          Instructions);
+          Value *PtrU =
+              B.CreateInBoundsGEP(ElemTy, UK.BasePtr, PhysU, "array.p.ptr");
+          Value *PtrM =
+              B.CreateInBoundsGEP(ElemTy, UK.BasePtr, PhysM, "array.wb.mptr");
+          Instructions += 2;
+          Cipher = B.CreateAlignedLoad(ElemTy, PtrU, GroupPermAlign,
+                                       "array.cipher");
+          Cipher->copyMetadata(*L);
+          Cipher->setMetadata(LLVMContext::MD_range, nullptr);
+          Cipher->setMetadata(Marker, Scalar);
+          LoadInst *MateLoad = B.CreateAlignedLoad(ElemTy, PtrM, GroupPermAlign,
+                                                   "array.wb.mcipher");
+          MateLoad->copyMetadata(*L);
+          MateLoad->setMetadata(LLVMContext::MD_range, nullptr);
+          MateLoad->setMetadata(Marker, Scalar);
+          ++Instructions;
+          LLVMValueRef RawOpU = Barrier(Opaque, wrap(L), wrap(Cipher));
+          if (!RawOpU)
+            return false;
+          auto *OpU = cast<Instruction>(unwrap(RawOpU));
+          OpU->setDebugLoc(L->getDebugLoc());
+          LLVMValueRef RawOpM = Barrier(Opaque, wrap(L), wrap(MateLoad));
+          if (!RawOpM)
+            return false;
+          auto *OpM = cast<Instruction>(unwrap(RawOpM));
+          OpM->setDebugLoc(L->getDebugLoc());
+          Instructions += 2;
+          Value *Unmixed = emitWhiteBoxPairUnmix(
+              B, OpU, OpM, PairK, IsRight, UK.K0, UK.M2, UK.QMul, ElemTy,
+              IndexedElemBits, GroupRefPlan, Instructions);
+          LLVMValueRef RawOpFin = Barrier(Opaque, wrap(L), wrap(Unmixed));
+          if (!RawOpFin)
+            return false;
+          auto *OpFin = cast<Instruction>(unwrap(RawOpFin));
+          OpFin->setDebugLoc(L->getDebugLoc());
+          ++Instructions;
+          OpaqueCipher = OpFin;
+        } else {
+          Value *PermPtr =
+              B.CreateInBoundsGEP(ElemTy, UK.BasePtr, SlotIdx, "array.p.ptr");
+          ++Instructions;
+          Cipher = B.CreateAlignedLoad(ElemTy, PermPtr, GroupPermAlign,
+                                       "array.cipher");
+          Cipher->copyMetadata(*L);
+          Cipher->setMetadata(LLVMContext::MD_range, nullptr);
+          Cipher->setMetadata(Marker, Scalar);
+        }
       } else {
         Cipher = cast<LoadInst>(L->clone());
         B.Insert(Cipher, "array.cipher");
@@ -4471,12 +5002,15 @@ struct Policy {
         Cipher->setMetadata(Marker, Scalar);
       }
 
-      LLVMValueRef RawOpaque = Barrier(Opaque, wrap(L), wrap(Cipher));
-      if (!RawOpaque)
-        return false;
-      auto *OpaqueCipher = cast<Instruction>(unwrap(RawOpaque));
-      OpaqueCipher->setDebugLoc(L->getDebugLoc());
-      ++Instructions;
+      if (!OpaqueCipher) {
+        LLVMValueRef RawOpaque = Barrier(Opaque, wrap(L), wrap(Cipher));
+        if (!RawOpaque)
+          return false;
+        auto *OpInst = cast<Instruction>(unwrap(RawOpaque));
+        OpInst->setDebugLoc(L->getDebugLoc());
+        ++Instructions;
+        OpaqueCipher = OpInst;
+      }
 
       Value *IdxK1 = B.CreateMul(IdxVal, UK.K1, "array.ks.mul");
       Value *State0 = B.CreateAdd(UK.K0, IdxK1, "array.ks.st");
@@ -4568,7 +5102,7 @@ struct Policy {
       GlobalVariable *GV = GroupGlobals[I];
       GV->setInitializer(encodeIndexedArray(
           GV->getInitializer(), IndexedElemBits, Keys[I], AllPermOk, ForceModN,
-          &GroupRefPlan));
+          &GroupRefPlan, AllowGroupTargetK));
       if (I == 0) {
         GV->setMetadata(
             Marker, numbers(C, {1, GroupBytes[0], Loads.size(), 0, Growth}));

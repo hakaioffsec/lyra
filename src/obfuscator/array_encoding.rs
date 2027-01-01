@@ -3665,4 +3665,230 @@ caught:
             );
         }
     }
+
+    #[test]
+    fn target_k_feistel_index_bijection_and_whitebox_paired_tables_execute_across_5_targets() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        let ir = r#"
+@sbox16 = private unnamed_addr constant [16 x i32] [
+  i32 608135816, i32 -2052912941, i32 320440878, i32 57701188,
+  i32 -1542899678, i32 698298832, i32 -1372485312, i32 1502002290,
+  i32 1236535329, i32 -165796510, i32 -1069501632, i32 643717713,
+  i32 -373897302, i32 -701558691, i32 38016083, i32 -660478335
+], align 4
+@rcon6 = private unnamed_addr constant [6 x i32] [
+  i32 608135816, i32 -2052912941, i32 320440878,
+  i32 57701188, i32 -1542899678, i32 698298832
+], align 4
+@odd7 = private unnamed_addr constant [7 x i16] [
+  i16 4660, i16 -21555, i16 12345, i16 -32000, i16 777, i16 25001, i16 -13
+], align 2
+@tri3 = private unnamed_addr constant [3 x i8] [i8 19, i8 -77, i8 123], align 1
+@sel_a = private unnamed_addr constant [8 x i64] [
+  i64 111111111111, i64 222222222222, i64 333333333333, i64 444444444444,
+  i64 555555555555, i64 666666666666, i64 777777777777, i64 888888888888
+], align 8
+@sel_b = private unnamed_addr constant [8 x i64] [
+  i64 -111111111111, i64 -222222222222, i64 -333333333333, i64 -444444444444,
+  i64 -555555555555, i64 -666666666666, i64 -777777777777, i64 -888888888888
+], align 8
+
+define i32 @eval_sbox(i64 %idx, i32 %salt) {
+entry:
+  %i = and i64 %idx, 15
+  %p = getelementptr inbounds [16 x i32], ptr @sbox16, i64 0, i64 %i
+  %v = load i32, ptr %p, align 4
+  %r = xor i32 %v, %salt
+  ret i32 %r
+}
+
+define i64 @eval_nonpow2_and_select(i64 %idx, i32 %sel) {
+entry:
+  %i6 = urem i64 %idx, 6
+  %p6 = getelementptr inbounds [6 x i32], ptr @rcon6, i64 0, i64 %i6
+  %v6 = load i32, ptr %p6, align 4
+  %i7 = urem i64 %idx, 7
+  %p7 = getelementptr inbounds [7 x i16], ptr @odd7, i64 0, i64 %i7
+  %v7 = load i16, ptr %p7, align 2
+  %i3 = urem i64 %idx, 3
+  %p3 = getelementptr inbounds [3 x i8], ptr @tri3, i64 0, i64 %i3
+  %v3 = load i8, ptr %p3, align 1
+  %c = icmp ne i32 %sel, 0
+  %base = select i1 %c, ptr @sel_a, ptr @sel_b
+  %i8 = and i64 %idx, 7
+  %ps = getelementptr inbounds [8 x i64], ptr %base, i64 0, i64 %i8
+  %vs = load i64, ptr %ps, align 8
+  %e6 = zext i32 %v6 to i64
+  %e7 = zext i16 %v7 to i64
+  %e3 = zext i8 %v3 to i64
+  %m0 = xor i64 %vs, %e6
+  %m1 = add i64 %m0, %e7
+  %out = xor i64 %m1, %e3
+  ret i64 %out
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type SboxFn = unsafe extern "C" fn(u64, u32) -> u32;
+        type NonPow2Fn = unsafe extern "C" fn(u64, u32) -> u64;
+        let ref_sbox = unsafe { plain_ee.get_function::<SboxFn>("eval_sbox") }.unwrap();
+        let ref_mix =
+            unsafe { plain_ee.get_function::<NonPow2Fn>("eval_nonpow2_and_select") }.unwrap();
+
+        for seed in [0u64, 1, 42] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let globals_before = obf.get_globals().count();
+            let before_insts = instruction_count(&obf);
+            let (counts, added) = run_mode(&ctx, &mut obf, seed, true);
+            assert_eq!(counts.transformed, 6, "seed={seed}");
+            assert_eq!(added.indexed_arrays, 6, "seed={seed}");
+            assert_eq!(
+                obf.get_globals().count(),
+                globals_before,
+                "Target K white-box paired tables must not add extra globals (seed={seed})"
+            );
+            assert_eq!(
+                instruction_count(&obf) - before_insts,
+                added.instructions,
+                "exact instruction accounting for Target K (seed={seed})"
+            );
+            obf.verify().unwrap();
+
+            let text = obf.print_to_string().to_string();
+            for marker in [
+                "array.pf.out",
+                "array.pf.l3",
+                "array.pf.in",
+                "array.wb.mptr",
+                "array.wb.mcipher",
+                "array.wb.unmix",
+                "array.wb.tail",
+            ] {
+                assert!(
+                    text.contains(marker),
+                    "expected Target K marker {marker} (seed={seed})"
+                );
+            }
+
+            // Verify exact runtime equivalence across every table index and select arm.
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let obf_sbox = unsafe { obf_ee.get_function::<SboxFn>("eval_sbox") }.unwrap();
+            let obf_mix =
+                unsafe { obf_ee.get_function::<NonPow2Fn>("eval_nonpow2_and_select") }.unwrap();
+            for idx in 0..42u64 {
+                assert_eq!(
+                    unsafe { obf_sbox.call(idx, (idx as u32).wrapping_mul(0x9e37_79b9)) },
+                    unsafe { ref_sbox.call(idx, (idx as u32).wrapping_mul(0x9e37_79b9)) },
+                    "sbox mismatch seed={seed} idx={idx}"
+                );
+                for sel in [0u32, 1] {
+                    assert_eq!(
+                        unsafe { obf_mix.call(idx, sel) },
+                        unsafe { ref_mix.call(idx, sel) },
+                        "nonpow2/select mismatch seed={seed} idx={idx} sel={sel}"
+                    );
+                }
+            }
+
+            // Prove genuine 2-cell white-box pair entanglement: flipping 1 bit in
+            // physical cell 0 of `@sbox16` MUST corrupt >= 2 distinct logical indices!
+            let tampered = parse(&ctx, &text);
+            util::set_native_test_target(&tampered);
+            let gv = tampered.get_global("sbox16").unwrap();
+            let init_ref = gv.get_initializer().unwrap().as_value_ref();
+            let i32_ty = ctx.i32_type();
+            let mut elems = Vec::with_capacity(16);
+            for k in 0..16u32 {
+                let v = unsafe {
+                    let el = llvm_sys::core::LLVMGetAggregateElement(init_ref, k);
+                    llvm_sys::core::LLVMConstIntGetZExtValue(el)
+                };
+                let nv = if k == 0 { v ^ 1 } else { v };
+                elems.push(i32_ty.const_int(nv, false));
+            }
+            gv.set_initializer(&i32_ty.const_array(&elems));
+            let tamp_ee = tampered
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let tamp_sbox = unsafe { tamp_ee.get_function::<SboxFn>("eval_sbox") }.unwrap();
+            let corrupted_indices = (0..16u64)
+                .filter(|&i| unsafe { tamp_sbox.call(i, 0) != ref_sbox.call(i, 0) })
+                .count();
+            assert!(
+                corrupted_indices >= 2,
+                "1-bit physical cell corruption must affect >= 2 paired logical indices (got {corrupted_indices}, seed={seed})"
+            );
+
+            // Verify opaque-symbols renames all internal table symbols cleanly.
+            super::super::opaque_symbols::apply(&ctx, &mut obf).unwrap();
+            obf.verify().unwrap();
+            let clean = obf.print_to_string().to_string();
+            for sym in [
+                "@sbox_pow2",
+                "@tbl_np2_6",
+                "@tbl_np2_7",
+                "@tbl_np2_3",
+                "@sel_a",
+                "@sel_b",
+            ] {
+                assert!(
+                    !clean.contains(sym),
+                    "opaque_symbols should rename {sym} (seed={seed})"
+                );
+            }
+        }
+
+        // Cross-target object lowering across all 5 native CI triples.
+        util::init_llvm_test_targets();
+        for (triple, dl) in [
+            (
+                "x86_64-unknown-linux-gnu",
+                "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32",
+            ),
+            (
+                "x86_64-pc-windows-msvc",
+                "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128",
+            ),
+        ] {
+            let full = format!("target triple = \"{triple}\"\ntarget datalayout = \"{dl}\"\n{ir}");
+            let mut m = parse(&ctx, &full);
+            let (counts, _) = run_mode(&ctx, &mut m, 42, true);
+            assert_eq!(counts.transformed, 6, "triple={triple}");
+            super::super::opaque_symbols::apply(&ctx, &mut m).unwrap();
+            m.verify().unwrap();
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            let obj = tm.write_to_memory_buffer(&m, FileType::Object).unwrap();
+            assert!(!obj.as_slice().is_empty(), "lowering failed on {triple}");
+        }
+    }
 }
