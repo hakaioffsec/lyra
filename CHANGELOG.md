@@ -7,6 +7,10 @@ pass contracts, measured benchmarks, and evidence limits live in
 
 ## Unreleased
 
+### Changed
+
+- **Split-domain anti-oracle VM register read/write helpers, isolated `OuterDomCtx`, & `ReadAffToDyneqPair` domain decode fix (`--vm-threaded-dispatch`, `src/obfuscator/virtualization.cpp`)**: split the per-write `BNT` epoch-keyed degree-4 nonlinear VM register bijection $E = E_{\text{outer}} \circ E_{\text{inner}}$ across the helper/caller boundary and isolated `PoolCtx[8]` to a volatile-wiped `[4 x i64]` `vm.odomctx` (outer scalars only, keeping all 256-bit invocation-random `D[0..3]`/`DInv[0..3]` lanes strictly inside caller-private `vm.domctx`) so shared `@__lyra_vm_read_{32,64}[_v{0..5}]` and `@__lyra_vm_write_{32,64}[_v{0..5}]` helpers execute **only** the outer quadratic-rotation layer $E_{\text{outer}}$ (`SlotQ2`, `Rot`) and never load or reach `D`/`DInv` lanes or materialize `Lane32`, `SlotA`, `SlotQ1`, `PreRot`, `SlotK`, `V0`, `T`, `VTDom`, or plaintext register values, while dispersed caller sites (`ReadAff`, `ReadAffField`, `OutlinedInitShares`, `OutlinedWriteShares`) complete $E_{\text{inner}}$ inline with per-block scalar caching, per-site barriered `SlotStatic` splits, and `=r,0,r` zero-coexistence fences — eliminating the 3-PC shared-helper virtual-register trace oracle; also fixed `ReadAffToDyneqPair` to decode the active `BNT` epoch-keyed register value domain (`EmitDomDecodeBool`) for standalone 32/64-bit dynamic equality compares under `--vm-threaded-dispatch`.
+
 ## v1.6.0 (2026-12-31)
 
 ### Changed
