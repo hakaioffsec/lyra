@@ -7235,6 +7235,8 @@ static constexpr unsigned kVmWriteVariants = 6u;
 static constexpr unsigned kVmA2BVariants = 6u;
 static constexpr unsigned kVmCInitVariants = 4u;
 static constexpr unsigned kVmDCtxSlots = 12u;
+static constexpr unsigned kVmSCtxSlots = 8u;
+static constexpr unsigned kVmMaxSoABanks = 4u;
 static constexpr unsigned kVmCInitMetaSlots = 8u;
 static constexpr unsigned kVmDomCtxSlots = 12u;
 
@@ -7331,6 +7333,7 @@ struct VmHelperParams {
   unsigned DynMaskSh = 17;
 
   unsigned DCtxPerm[kVmDCtxSlots] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  unsigned SCtxPerm[kVmSCtxSlots] = {0, 1, 2, 3, 4, 5, 6, 7};
   uint64_t DCtxXor[kVmDCtxSlots] = {};
   uint64_t DCtxMul[kVmDCtxSlots] = {};
   uint64_t DCtxInvMul32[kVmDCtxSlots] = {};
@@ -7715,6 +7718,10 @@ static VmHelperParams deriveVmHelperParams(Module &M, uint64_t PassSeed) {
     P.DCtxPerm[K] = K;
   for (unsigned K = kVmDCtxSlots - 1u; K != 0; --K)
     std::swap(P.DCtxPerm[K], P.DCtxPerm[nextRandom(DS) % (K + 1)]);
+  for (unsigned K = 0; K != kVmSCtxSlots; ++K)
+    P.SCtxPerm[K] = K;
+  for (unsigned K = kVmSCtxSlots - 1u; K != 0; --K)
+    std::swap(P.SCtxPerm[K], P.SCtxPerm[nextRandom(DS) % (K + 1)]);
   for (unsigned K = 0; K != kVmDCtxSlots; ++K) {
     P.DCtxXor[K] = genNonTrivialOdd64(DS);
     P.DCtxMul[K] = genNonTrivialOdd64(DS);
@@ -7950,6 +7957,22 @@ static Value *emitVmLoadDCtxKey(IRBuilder<> &B, Value *DCtxPtr,
     Val = B.CreateXor(Val, DM, std::string(Name) + ".dyn");
   }
   return Val;
+}
+
+static Value *emitVmLoadSCtxKey(IRBuilder<> &B, Value *SCtxPtr, Value *DCtxPtr,
+                                unsigned LogicalSlot, const VmHelperParams &HP,
+                                const char *Name) {
+  IntegerType *I32 = Type::getInt32Ty(B.getContext());
+  unsigned Phys = HP.SCtxPerm[LogicalSlot];
+  Value *Ptr = B.CreateInBoundsGEP(I32, SCtxPtr, {ConstantInt::get(I32, Phys)});
+  Value *Enc = B.CreateLoad(I32, Ptr, std::string(Name) + ".enc");
+  Value *Val = emitVmDecodeScalar(B, Enc, HP.DCtxXor[LogicalSlot],
+                                  HP.DCtxInvMul32[LogicalSlot],
+                                  HP.DCtxAdd[LogicalSlot], Name);
+  Value *PM = emitVmLoadDCtxRaw(B, DCtxPtr, 6u, HP, "vm.sc.pm");
+  Value *DM = B.CreateMul(PM, ConstantInt::get(I32, HP.DCtxDynMul[LogicalSlot]),
+                          "vm.sc.dm");
+  return B.CreateXor(Val, DM, std::string(Name) + ".dyn");
 }
 
 static uint32_t relSlotBiasHost(uint32_t Slot, uint32_t Bias, uint32_t Mul,
@@ -9608,12 +9631,15 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
   IRBuilder<> B(Entry);
   Value *PCtx = Fn->getArg(PCtxPos);
   Value *RowPtr = Fn->getArg(RowPos);
-  Value *FieldIdx = Fn->getArg(FieldPos);
+  Value *PackedField = Fn->getArg(FieldPos);
   Value *KeyPc = Fn->getArg(PcPos);
 
+  // Low 16 bits hold the logical FieldIdx (for keystream slot & transport key);
+  // high 16 bits hold the physical bank column offset inside `RowPtr`.
+  Value *FieldIdx = B.CreateAnd(PackedField, B.getInt32(0xffffu), "vm.rf.lf");
+  Value *PhysCol = B.CreateLShr(PackedField, B.getInt32(16u), "vm.rf.pc");
   Value *Word = B.CreateLoad(
-      I32, B.CreateInBoundsGEP(I32, RowPtr, {FieldIdx}, "vm.rf.wp"),
-      "vm.rf.w");
+      I32, B.CreateInBoundsGEP(I32, RowPtr, {PhysCol}, "vm.rf.wp"), "vm.rf.w");
   Value *BaseKey =
       emitVmLoadPCtxScalar(B, PoolCtxTy, PCtx, 6, I32, HP, "vm.rf.bk");
   Value *FieldStride =
@@ -10961,8 +10987,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     TagCheckMask = kTagMasks[nextRandom(GeoSeed) & 3u];
     SaltShift = kSaltShifts[nextRandom(GeoSeed) % 7u];
   }
-  ArrayType *RecordTy = ArrayType::get(I32, PhysRecordWords);
-  // Wait to construct `CodeTy` until `PhysNumRecords` (including Upgrade 5B
+  // Wait to construct `BankTy` until `PhysNumRecords` (including Upgrade 5B
   // seeded decoy records) is computed below.
   for (unsigned N = 0; N != P.Handlers.size(); ++N) {
     uint32_t Op;
@@ -10997,7 +11022,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                 P.maxRecords() > NumRecords ? (P.maxRecords() - NumRecords) : 0u)
           : 0u;
   const uint32_t PhysNumRecords = NumRecords + DecoyRecs;
-  ArrayType *CodeTy = ArrayType::get(RecordTy, PhysNumRecords);
   SmallVector<uint32_t, MaxRecords> LogToPhys(NumRecords);
   SmallVector<uint32_t, MaxRecords> PhysToLog(PhysNumRecords, UINT32_MAX);
   for (uint32_t I = 0; I != NumRecords; ++I) {
@@ -11055,6 +11079,107 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   const bool UseStackBytecode =
       P.EnableStackBytecode && P.EnableKeyedBytecode &&
       PhysNumRecords <= (P.IsSharedEngine ? 512u : 256u);
+  // Target J: Independently permuted split Structure-of-Arrays (SoA) bytecode
+  // banks eliminate fixed 0x50/0x60 AoS descriptor strides in .rodata and .text.
+  const bool HasSwitchDense = llvm::any_of(
+      P.Handlers, [](const Handler &H) { return H.K == Kind::SwitchDense; });
+  const bool UseSoABanks =
+      P.EnableKeyedBytecode && P.EnableOpaqueDispatch &&
+      PhysNumRecords >= 4u && CanBarrier;
+  uint32_t NumBanks = 1u;
+  std::array<uint32_t, kVmMaxSoABanks> BankWidth = {PhysRecordWords, 0u, 0u, 0u};
+  std::array<uint32_t, kVmMaxSoABanks> BankRoRot = {0u, 0u, 0u, 0u};
+  std::array<uint32_t, RecordWords> FieldBank = {};
+  std::array<uint32_t, RecordWords> FieldCol = {};
+  uint32_t PathABank = 0u;
+  uint32_t PathACol = RecordBaseOffset > 0u ? (RecordBaseOffset - 1u) : 0u;
+  uint32_t PathBBank = 0u;
+  uint32_t PathBCol = RecordBaseOffset + RecordWords;
+  uint32_t SwitchDenseB2Base = 0u;
+  for (uint32_t FIdx = 0; FIdx != RecordWords; ++FIdx) {
+    FieldBank[FIdx] = 0u;
+    FieldCol[FIdx] = RecordBaseOffset + FIdx;
+  }
+  if (UseSoABanks) {
+    if (!HasSwitchDense) {
+      NumBanks = 4u;
+      static constexpr uint32_t kWidthProfiles[4][4] = {
+          {4u, 5u, 6u, 5u},
+          {5u, 4u, 5u, 6u},
+          {6u, 5u, 4u, 5u},
+          {3u, 6u, 5u, 6u},
+      };
+      const uint32_t ProfIdx = static_cast<uint32_t>(nextRandom(GeoSeed) & 3u);
+      SmallVector<std::pair<uint32_t, uint32_t>, 20> Slots;
+      for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx) {
+        BankWidth[BIdx] = kWidthProfiles[ProfIdx][BIdx];
+        for (uint32_t CIdx = 0; CIdx != BankWidth[BIdx]; ++CIdx)
+          Slots.push_back({BIdx, CIdx});
+      }
+      for (uint32_t K = static_cast<uint32_t>(Slots.size()) - 1u; K != 0u; --K)
+        std::swap(Slots[K], Slots[nextRandom(GeoSeed) % (K + 1u)]);
+      for (uint32_t FIdx = 0; FIdx != RecordWords; ++FIdx) {
+        FieldBank[FIdx] = Slots[FIdx].first;
+        FieldCol[FIdx] = Slots[FIdx].second;
+      }
+      PathABank = Slots[RecordWords].first;
+      PathACol = Slots[RecordWords].second;
+      PathBBank = Slots[RecordWords + 1u].first;
+      PathBCol = Slots[RecordWords + 1u].second;
+    } else {
+      NumBanks = 3u;
+      static constexpr uint32_t kDenseProfiles[4][3] = {
+          {5u, 4u, 13u},
+          {4u, 5u, 14u},
+          {6u, 3u, 15u},
+          {3u, 6u, 17u},
+      };
+      const uint32_t DProfIdx =
+          static_cast<uint32_t>(nextRandom(GeoSeed) & 3u);
+      BankWidth = {kDenseProfiles[DProfIdx][0], kDenseProfiles[DProfIdx][1],
+                   kDenseProfiles[DProfIdx][2], 0u};
+      const uint32_t B2Slack = BankWidth[2] - (RecordWords - 4u);
+      SwitchDenseB2Base =
+          B2Slack > 0u
+              ? static_cast<uint32_t>(nextRandom(GeoSeed) % (B2Slack + 1u))
+              : 0u;
+      SmallVector<std::pair<uint32_t, uint32_t>, 12> FrontSlots;
+      for (uint32_t BIdx = 0u; BIdx != 2u; ++BIdx)
+        for (uint32_t CIdx = 0u; CIdx != BankWidth[BIdx]; ++CIdx)
+          FrontSlots.push_back({BIdx, CIdx});
+      for (uint32_t K = static_cast<uint32_t>(FrontSlots.size()) - 1u; K != 0u;
+           --K)
+        std::swap(FrontSlots[K], FrontSlots[nextRandom(GeoSeed) % (K + 1u)]);
+      for (uint32_t FIdx = 0u; FIdx != 4u; ++FIdx) {
+        FieldBank[FIdx] = FrontSlots[FIdx].first;
+        FieldCol[FIdx] = FrontSlots[FIdx].second;
+      }
+      PathABank = FrontSlots[4].first;
+      PathACol = FrontSlots[4].second;
+      PathBBank = FrontSlots[5].first;
+      PathBCol = FrontSlots[5].second;
+      for (uint32_t FIdx = 4u; FIdx != RecordWords; ++FIdx) {
+        FieldBank[FIdx] = 2u;
+        FieldCol[FIdx] = SwitchDenseB2Base + (FIdx - 4u);
+      }
+    }
+    // Assign pairwise distinct compile-time row rotations across all banks.
+    for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx) {
+      uint32_t Cand = static_cast<uint32_t>(nextRandom(GeoSeed) % PhysNumRecords);
+      bool Clash = true;
+      for (uint32_t Try = 0; Try != PhysNumRecords && Clash; ++Try) {
+        Clash = false;
+        for (uint32_t Prev = 0; Prev != BIdx; ++Prev) {
+          if (BankRoRot[Prev] == Cand) {
+            Clash = true;
+            Cand = (Cand + 1u) % PhysNumRecords;
+            break;
+          }
+        }
+      }
+      BankRoRot[BIdx] = Cand;
+    }
+  }
   Out.UseRelHandlerTable = UseRelHandlerTable;
   Out.RelOffBias = RelOffBias;
   Out.RelSlotMul = RelSlotMul;
@@ -11790,10 +11915,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
   }
 
-  SmallVector<Constant *, MaxRecords> Code;
   SmallVector<Constant *, MaxRecords> NextWords;
-  std::vector<uint32_t> RawCodeWords;
-  RawCodeWords.reserve(static_cast<size_t>(PhysNumRecords) * PhysRecordWords);
+  std::array<std::vector<uint32_t>, kVmMaxSoABanks> BankRoWords;
+  for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx) {
+    BankRoWords[BIdx].resize(static_cast<size_t>(PhysNumRecords) *
+                             BankWidth[BIdx]);
+    for (uint32_t &Cell : BankRoWords[BIdx])
+      Cell = static_cast<uint32_t>(nextRandom(GeoSeed));
+  }
   SmallVector<uint32_t, MaxRecords> RawNextWords;
   for (uint32_t PhysIdx = 0; PhysIdx != PhysNumRecords; ++PhysIdx) {
     uint32_t LogIdx = PhysToLog[PhysIdx];
@@ -11815,8 +11944,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     const std::array<uint32_t, RecordWords> &RecWords =
         IsDecoy ? DecoyWords : P.Records[LogIdx].Words;
-    SmallVector<Constant *, 24> Words;
-    Words.reserve(PhysRecordWords);
     uint32_t RecPK = 0u;
     uint32_t RecPathPartA = 0u;
     uint32_t RecPathPartB = 0u;
@@ -11825,18 +11952,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                       : RecordPathKey[LogIdx];
       RecPathPartA = static_cast<uint32_t>(nextRandom(PathSeed)) | 1u;
       RecPathPartB = RecPK ^ RecPathPartA;
-    }
-    for (uint32_t Pad = 0; Pad != RecordBaseOffset; ++Pad) {
-      uint32_t PW = static_cast<uint32_t>(nextRandom(GeoSeed));
-      if (UsePathEntangledVpc && Pad + 1u == RecordBaseOffset) {
-        uint32_t T0 = static_cast<uint32_t>(
-            ((PhysIdx * PathKeyStride) ^ PathKeyBase) * PathKeyMul2);
-        uint32_t PMask =
-            static_cast<uint32_t>((T0 ^ (T0 >> PathKeySh)) * PathKeyMul3);
-        PW = RecPathPartA ^ PMask;
-      }
-      RawCodeWords.push_back(PW);
-      Words.push_back(ConstantInt::get(I32, PW));
+      uint32_t T0 = static_cast<uint32_t>(
+          ((PhysIdx * PathKeyStride) ^ PathKeyBase) * PathKeyMul2);
+      uint32_t PMaskA =
+          static_cast<uint32_t>((T0 ^ (T0 >> PathKeySh)) * PathKeyMul3);
+      uint32_t RoRowA = (PhysIdx + BankRoRot[PathABank]) % PhysNumRecords;
+      BankRoWords[PathABank][RoRowA * BankWidth[PathABank] + PathACol] =
+          RecPathPartA ^ PMaskA;
+
+      uint32_t TB0 = static_cast<uint32_t>(
+          ((PhysIdx * PathBKeyStride) ^ PathBKeyBase) * PathBKeyMul2);
+      uint32_t PMaskB =
+          static_cast<uint32_t>((TB0 ^ (TB0 >> PathBKeySh)) * PathBKeyMul3);
+      uint32_t RoRowB = (PhysIdx + BankRoRot[PathBBank]) % PhysNumRecords;
+      BankRoWords[PathBBank][RoRowB * BankWidth[PathBBank] + PathBCol] =
+          RecPathPartB ^ PMaskB;
     }
     const bool UseMemberBcKeyBuild =
         P.IsSharedEngine && P.EnableKeyedBytecode && !P.MemberBcKeys.empty();
@@ -11871,23 +12001,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         uint32_t SlotMask = SlotMixed ^ BaseKey ^ RecMemberKey;
         W ^= SlotMask;
       }
-      RawCodeWords.push_back(W);
-      Words.push_back(ConstantInt::get(I32, W));
+      uint32_t BIdx = FieldBank[FieldIdx];
+      uint32_t RoRow = (PhysIdx + BankRoRot[BIdx]) % PhysNumRecords;
+      BankRoWords[BIdx][RoRow * BankWidth[BIdx] + FieldCol[FieldIdx]] = W;
     }
-    for (uint32_t Pad = RecordBaseOffset + RecordWords; Pad != PhysRecordWords;
-         ++Pad) {
-      uint32_t PW = static_cast<uint32_t>(nextRandom(GeoSeed));
-      if (UsePathEntangledVpc && Pad == RecordBaseOffset + RecordWords) {
-        uint32_t TB0 = static_cast<uint32_t>(
-            ((PhysIdx * PathBKeyStride) ^ PathBKeyBase) * PathBKeyMul2);
-        uint32_t PMaskB =
-            static_cast<uint32_t>((TB0 ^ (TB0 >> PathBKeySh)) * PathBKeyMul3);
-        PW = RecPathPartB ^ PMaskB;
-      }
-      RawCodeWords.push_back(PW);
-      Words.push_back(ConstantInt::get(I32, PW));
-    }
-    Code.push_back(ConstantArray::get(RecordTy, Words));
     if (P.EnableOpaqueDispatch) {
       uint32_t NextEnc = static_cast<uint32_t>(nextRandom(OpaqueSeed));
       if (!IsDecoy) {
@@ -11917,17 +12034,109 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       uint32_t NextMask = NextSlot ^ BaseKey ^ RecMemberKey;
       uint32_t StoredNext = NextEnc ^ NextMask;
       RawNextWords.push_back(StoredNext);
-      NextWords.push_back(ConstantInt::get(I32, StoredNext));
     }
+  }
+  // Target J: Compile-time CBC/Feistel pre-chaining of .rodata bytecode banks
+  // and NextTable when `--vm-stack-bytecode` is active (unwrapped into
+  // position-/record-coupled per-invocation stack windows at VM entry).
+  struct BankCbcParams {
+    uint32_t Init = 1u;
+    uint32_t RowMul = 1u;
+    uint32_t ColMul = 1u;
+    uint32_t Mul1 = 1u;
+    uint32_t Mul2 = 1u;
+    uint32_t Mul3 = 1u;
+    uint32_t Rot = 11u;
+  };
+  std::array<BankCbcParams, kVmMaxSoABanks> BankCbc{};
+  BankCbcParams NextCbc{};
+  auto BankCbcStepHost = [](uint32_t &State, uint32_t PlainW, uint32_t RoRow,
+                            uint32_t Col, const BankCbcParams &CP) -> uint32_t {
+    uint32_t Pos = RoRow * CP.RowMul + Col * CP.ColMul;
+    uint32_t T0 = (State ^ Pos) * CP.Mul1;
+    uint32_t S = (T0 ^ (T0 >> 15u)) * CP.Mul2;
+    uint32_t StoredW = PlainW ^ S;
+    uint32_t X = State ^ PlainW;
+    uint32_t R = (X << CP.Rot) | (X >> (32u - CP.Rot));
+    State = R * CP.Mul3 + StoredW;
+    return StoredW;
+  };
+  if (UseStackBytecode) {
+    uint64_t CbcSeed = Seed ^ UINT64_C(0x535441434b434243);
+    auto GenOdd32 = [&]() -> uint32_t {
+      uint32_t V = static_cast<uint32_t>(nextRandom(CbcSeed)) | 1u;
+      if ((V & 0xffu) == 1u)
+        V ^= 0x5au;
+      return V | 0x00010001u;
+    };
+    for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx) {
+      BankCbc[BIdx].Init = GenOdd32();
+      BankCbc[BIdx].RowMul = GenOdd32();
+      BankCbc[BIdx].ColMul = GenOdd32();
+      BankCbc[BIdx].Mul1 = GenOdd32();
+      BankCbc[BIdx].Mul2 = GenOdd32();
+      BankCbc[BIdx].Mul3 = GenOdd32();
+      BankCbc[BIdx].Rot = 5u + static_cast<uint32_t>(nextRandom(CbcSeed) % 23u);
+      uint32_t St = BankCbc[BIdx].Init;
+      for (uint32_t R = 0; R != PhysNumRecords; ++R) {
+        for (uint32_t CIdx = 0; CIdx != BankWidth[BIdx]; ++CIdx) {
+          size_t Flat = static_cast<size_t>(R) * BankWidth[BIdx] + CIdx;
+          BankRoWords[BIdx][Flat] =
+              BankCbcStepHost(St, BankRoWords[BIdx][Flat], R, CIdx, BankCbc[BIdx]);
+        }
+      }
+    }
+    if (P.EnableOpaqueDispatch && !RawNextWords.empty()) {
+      NextCbc.Init = GenOdd32();
+      NextCbc.RowMul = GenOdd32();
+      NextCbc.ColMul = 1u;
+      NextCbc.Mul1 = GenOdd32();
+      NextCbc.Mul2 = GenOdd32();
+      NextCbc.Mul3 = GenOdd32();
+      NextCbc.Rot = 5u + static_cast<uint32_t>(nextRandom(CbcSeed) % 23u);
+      uint32_t St = NextCbc.Init;
+      for (uint32_t R = 0; R != PhysNumRecords; ++R)
+        RawNextWords[R] = BankCbcStepHost(St, RawNextWords[R], R, 0u, NextCbc);
+    }
+  }
+  if (P.EnableOpaqueDispatch) {
+    for (uint32_t R = 0; R != PhysNumRecords; ++R)
+      NextWords.push_back(ConstantInt::get(I32, RawNextWords[R]));
   }
   if (P.EnableKeyedBytecode)
     P.KeyedBytecodeWords =
         static_cast<uint64_t>(P.Records.size()) * RecordWords;
-  Out.Code = new GlobalVariable(M, CodeTy, true, GlobalValue::PrivateLinkage,
-                                ConstantArray::get(CodeTy, Code),
-                                P.Name + ".lyra.vm.bytecode");
-  Out.Code->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
-  Out.Code->setAlignment(Align(4));
+  std::array<ArrayType *, kVmMaxSoABanks> BankRowTy = {};
+  std::array<ArrayType *, kVmMaxSoABanks> BankTy = {};
+  std::array<GlobalVariable *, kVmMaxSoABanks> BankGVs = {};
+  for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx) {
+    BankRowTy[BIdx] = ArrayType::get(I32, BankWidth[BIdx]);
+    BankTy[BIdx] = ArrayType::get(BankRowTy[BIdx], PhysNumRecords);
+    SmallVector<Constant *, MaxRecords> Rows;
+    Rows.reserve(PhysNumRecords);
+    for (uint32_t R = 0; R != PhysNumRecords; ++R) {
+      SmallVector<Constant *, 24> RowCols;
+      RowCols.reserve(BankWidth[BIdx]);
+      for (uint32_t CIdx = 0; CIdx != BankWidth[BIdx]; ++CIdx) {
+        RowCols.push_back(ConstantInt::get(
+            I32, BankRoWords[BIdx][static_cast<size_t>(R) * BankWidth[BIdx] +
+                                   CIdx]));
+      }
+      Rows.push_back(ConstantArray::get(BankRowTy[BIdx], RowCols));
+    }
+    std::string GVName =
+        BIdx == 0u
+            ? (P.Name + ".lyra.vm.bytecode").str()
+            : (P.Name + ".lyra.vm.bc.b" + std::to_string(BIdx)).str();
+    BankGVs[BIdx] = new GlobalVariable(
+        M, BankTy[BIdx], true, GlobalValue::PrivateLinkage,
+        ConstantArray::get(BankTy[BIdx], Rows), GVName);
+    BankGVs[BIdx]->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+    BankGVs[BIdx]->setAlignment(Align(4));
+    if (BIdx > 0u)
+      Out.ExtraGlobals.push_back(BankGVs[BIdx]);
+  }
+  Out.Code = BankGVs[0];
   ArrayType *NextTy = nullptr;
   if (P.EnableOpaqueDispatch) {
     NextTy = ArrayType::get(I32, PhysNumRecords);
@@ -12373,8 +12582,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           ChkIdxTy == I32
               ? OpaqueZero32
               : B.CreateZExt(OpaqueZero32, ChkIdxTy, "vm.rchk.zidx");
-      Value *OpaqueCodeBase = B.CreateInBoundsGEP(
-          B.getInt8Ty(), Out.Code, OpaqueZeroIdx, "vm.rchk.cbase");
+      std::array<Value *, kVmMaxSoABanks> OpaqueBankBase = {};
+      for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx) {
+        OpaqueBankBase[BIdx] = B.CreateInBoundsGEP(
+            B.getInt8Ty(), BankGVs[BIdx], OpaqueZeroIdx, "vm.rchk.cbase");
+      }
       uint64_t ExpectedChk = ChkInit;
       Value *RuntimeChk = ConstantInt::get(I64, ChkInit);
       auto FoldRodataWord = [&](uint64_t HostW, Value *RtW64) {
@@ -12394,17 +12606,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       const uint32_t SampleStep =
           PhysNumRecords <= 2u ? 1u : ((PhysNumRecords / CodeSamples) | 1u);
       for (uint32_t S = 0; S != CodeSamples; ++S) {
-        uint32_t PIdx = (SampleStart + S * SampleStep) % PhysNumRecords;
+        uint32_t BIdx = S % NumBanks;
+        uint32_t RIdx = (SampleStart + S * SampleStep) % PhysNumRecords;
         uint32_t WIdx =
-            static_cast<uint32_t>(nextRandom(ChkSeed) % PhysRecordWords);
-        uint32_t FlatIdx = PIdx * PhysRecordWords + WIdx;
+            static_cast<uint32_t>(nextRandom(ChkSeed) % BankWidth[BIdx]);
+        size_t FlatIdx = static_cast<size_t>(RIdx) * BankWidth[BIdx] + WIdx;
         uint64_t ByteOff = static_cast<uint64_t>(FlatIdx) * 4u;
         Value *WPtr = B.CreateInBoundsGEP(
-            B.getInt8Ty(), OpaqueCodeBase, ConstantInt::get(ChkIdxTy, ByteOff),
-            "vm.rchk.cp");
+            B.getInt8Ty(), OpaqueBankBase[BIdx],
+            ConstantInt::get(ChkIdxTy, ByteOff), "vm.rchk.cp");
         LoadInst *WLoad = B.CreateLoad(I32, WPtr, "vm.rchk.cw");
         WLoad->setAlignment(Align(4));
-        FoldRodataWord(RawCodeWords[FlatIdx],
+        FoldRodataWord(BankRoWords[BIdx][FlatIdx],
                        B.CreateZExt(WLoad, I64, "vm.rchk.cw64"));
       }
       if (Out.NextTable && !RawNextWords.empty()) {
@@ -16944,16 +17157,24 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *Mix = B.CreateXor(SM, Sh, std::string(Tag) + ".mx");
     return B.CreateAdd(RelOffBiasVal, Mix, Tag);
   };
-  AllocaInst *StackCodeAlloca = nullptr;
+  std::array<AllocaInst *, kVmMaxSoABanks> StackBankAlloca = {};
   AllocaInst *StackNextAlloca = nullptr;
+  AllocaInst *StackCtx = nullptr;
   Value *StackCodeKey = nullptr;
   Value *StackRotOffVal = nullptr;
+  std::array<Value *, kVmMaxSoABanks> StackBankRotVal = {};
+  Value *StackRowMulVal = nullptr;
+  Value *StackColMulVal = nullptr;
+  Value *StackPosSaltVal = nullptr;
+  Value *StackNextRowMulVal = nullptr;
   Value *StackNextRotOffVal = nullptr;
   Value *StackNextDeltaVal = nullptr;
   Value *StackPathDeltaAVal = nullptr;
   uint32_t StackPathBMul = 1u;
   uint32_t StackPathBAdd = 1u;
-  Value *ActiveCodePtr = Out.Code;
+  std::array<Value *, kVmMaxSoABanks> ActiveBankPtr = {};
+  for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx)
+    ActiveBankPtr[BIdx] = BankGVs[BIdx];
   Value *ActiveNextPtr = Out.NextTable;
   if (P.EnableKeyedBytecode) {
     BaseKeyVal = EmitI32Param(BaseKey, "vm.key.opaque", "vm.key.base");
@@ -17015,16 +17236,48 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       InitPcVal = B.CreateXor(InitPcVal, DynVpcKey, "vm.pc.init.dyn");
     }
   }
-  // Upgrade 5C + v1.6 (`--vm-stack-bytecode`): Unpack immutable `.rodata`
-  // bytecode and `NextTable` onto independently per-invocation-rotated stack
-  // windows (`StackRotOff` / `StackNextRotOff`), re-keying payload words with
-  // `StackCodeKey`, split path-key padding slots with distinct dynamic keys
-  // (`StackPathKeyA` / `StackPathKeyB`), and `NextTable` with an independent
-  // dynamic `StackNextKey`; volatile-zeroized on every exit.
+  // Target J (`--vm-stack-bytecode`): Unpack CBC/Feistel-chained `.rodata`
+  // bytecode banks and `NextTable` onto independently per-invocation-rotated
+  // stack windows (`StackBankAlloca[0..NumBanks-1]` / `StackNextAlloca`),
+  // re-keying EVERY cell with a position- and record-coupled invocation-dynamic
+  // keystream (`StackRowMul`, `StackColMul`, `StackPosSalt`, `StackNextRowMul`
+  // stored encrypted in volatile-wiped `vm.sctx`) — zero single-register
+  // uniform copy-loop XOR; volatile-zeroized on every exit.
+  auto ComputeStackPosMask = [&](uint32_t BankIdx, Value *RoRow, Value *ColVal,
+                                 Value *RowMulV, Value *ColMulV,
+                                 Value *PosSaltV, const char *Tag) -> Value * {
+    std::string P(Tag);
+    Value *RPart = B.CreateMul(RoRow, RowMulV, P + ".rm");
+    Value *CBias = B.CreateAdd(ColVal, B.getInt32(BankIdx * 17u + 3u), P + ".cb");
+    Value *CPart = B.CreateMul(CBias, ColMulV, P + ".cm");
+    Value *V0 = B.CreateXor(B.CreateAdd(RPart, CPart, P + ".s"), PosSaltV,
+                            P + ".x0");
+    Value *V1 = B.CreateMul(
+        B.CreateXor(V0, B.CreateLShr(V0, B.getInt32(15u), P + ".sh1"), P + ".x1"),
+        RowMulV, P + ".m2");
+    return B.CreateXor(V1, B.CreateLShr(V1, B.getInt32(13u), P + ".sh2"),
+                       P + ".pm");
+  };
+  auto ComputeStackNextPosMask = [&](Value *RoRow, Value *NextRowMulV,
+                                     Value *PosSaltV,
+                                     const char *Tag) -> Value * {
+    std::string P(Tag);
+    Value *V0 = B.CreateXor(B.CreateMul(RoRow, NextRowMulV, P + ".rm"),
+                            PosSaltV, P + ".x0");
+    Value *V1 = B.CreateMul(
+        B.CreateXor(V0, B.CreateLShr(V0, B.getInt32(15u), P + ".sh1"), P + ".x1"),
+        NextRowMulV, P + ".m2");
+    return B.CreateXor(V1, B.CreateLShr(V1, B.getInt32(13u), P + ".sh2"),
+                       P + ".pm");
+  };
   if (UseStackBytecode) {
     IRBuilder<> AB(&T.getEntryBlock(), T.getEntryBlock().begin());
-    StackCodeAlloca = AB.CreateAlloca(CodeTy, nullptr, "vm.scode");
-    StackCodeAlloca->setAlignment(Align(16));
+    for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx) {
+      std::string SName =
+          BIdx == 0u ? "vm.scode" : ("vm.scode.b" + std::to_string(BIdx));
+      StackBankAlloca[BIdx] = AB.CreateAlloca(BankTy[BIdx], nullptr, SName);
+      StackBankAlloca[BIdx]->setAlignment(Align(16));
+    }
     if (NextTy) {
       StackNextAlloca = AB.CreateAlloca(NextTy, nullptr, "vm.snext");
       StackNextAlloca->setAlignment(Align(16));
@@ -17046,6 +17299,19 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       return MaskBarrier(Src, Tag);
     };
     StackCodeKey = DeriveStackDyn32("vm.sc.key");
+    StackRowMulVal =
+        MaskBarrier(B.CreateOr(DeriveStackDyn32("vm.sc.rmr"), B.getInt32(1u),
+                               "vm.sc.rm0"),
+                    "vm.sc.rm");
+    StackColMulVal =
+        MaskBarrier(B.CreateOr(DeriveStackDyn32("vm.sc.cmr"), B.getInt32(1u),
+                               "vm.sc.cm0"),
+                    "vm.sc.cm");
+    StackPosSaltVal = DeriveStackDyn32("vm.sc.ps");
+    StackNextRowMulVal =
+        MaskBarrier(B.CreateOr(DeriveStackDyn32("vm.sn.rmr"), B.getInt32(1u),
+                               "vm.sn.rm0"),
+                    "vm.sn.rm");
     StackPathDeltaAVal = DeriveStackDyn32("vm.sc.pda");
     StackPathBMul = static_cast<uint32_t>(nextRandom(DecoySeed)) | 1u;
     if ((StackPathBMul & 0xffu) == 1u)
@@ -17070,8 +17336,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           B.CreateLShr(Prod, ConstantInt::get(I64, 32), std::string(Tag) + ".s"),
           I32, Tag);
     };
-    StackRotOffVal = DeriveFastRange(DeriveStackDyn32("vm.sc.rotr"),
-                                     PhysNumRecords, "vm.sc.rot");
+    for (uint32_t BIdx = 0; BIdx != kVmMaxSoABanks; ++BIdx) {
+      if (BIdx < NumBanks) {
+        StackBankRotVal[BIdx] = DeriveFastRange(
+            DeriveStackDyn32("vm.sc.rotr"), PhysNumRecords, "vm.sc.rot");
+      } else {
+        StackBankRotVal[BIdx] = B.getInt32(0);
+      }
+    }
+    StackRotOffVal = StackBankRotVal[0];
     StackNextRotOffVal = DeriveFastRange(DeriveStackDyn32("vm.sn.rotr"),
                                          PhysNumRecords, "vm.sn.rot");
     Value *StackNextKey = DeriveStackDyn32("vm.sn.key");
@@ -17085,55 +17358,103 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     if (OpCombinedXorVal)
       OpCombinedXorVal = B.CreateXor(OpCombinedXorVal, StackCodeKey, "vm.sc.cx");
 
-    BasicBlock *ScPre = B.GetInsertBlock();
-    BasicBlock *ScRecLoop = BasicBlock::Create(C, "vm.sc.rloop", &T);
-    BasicBlock *ScWordLoop = BasicBlock::Create(C, "vm.sc.wloop", &T);
-    BasicBlock *ScRecNext = BasicBlock::Create(C, "vm.sc.rnext", &T);
-    BasicBlock *ScDone = BasicBlock::Create(C, "vm.sc.done", &T);
-    B.CreateBr(ScRecLoop);
-    B.SetInsertPoint(ScRecLoop);
-    PHINode *RI = B.CreatePHI(I32, 2, "vm.sc.ri");
-    RI->addIncoming(B.getInt32(0), ScPre);
-    Value *RSum = B.CreateAdd(RI, StackRotOffVal, "vm.sc.rsum");
-    Value *RWrap = B.CreateSub(RSum, B.getInt32(PhysNumRecords), "vm.sc.rwrap");
-    Value *DstR = B.CreateSelect(
-        B.CreateICmpUGE(RSum, B.getInt32(PhysNumRecords), "vm.sc.rge"), RWrap,
-        RSum, "vm.sc.dr");
-    B.CreateBr(ScWordLoop);
+    Function *Fshl32Fn =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {I32});
+    for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx) {
+      const BankCbcParams &CP = BankCbc[BIdx];
+      Value *CbcInitV = EmitI32Param(CP.Init, "vm.cbc.in.op", "vm.cbc.in");
+      Value *CbcRMulV = EmitI32Param(CP.RowMul, "vm.cbc.rm.op", "vm.cbc.rm");
+      Value *CbcCMulV = EmitI32Param(CP.ColMul, "vm.cbc.cm.op", "vm.cbc.cm");
+      Value *CbcM1V = EmitI32Param(CP.Mul1, "vm.cbc.m1.op", "vm.cbc.m1");
+      Value *CbcM2V = EmitI32Param(CP.Mul2, "vm.cbc.m2.op", "vm.cbc.m2");
+      Value *CbcM3V = EmitI32Param(CP.Mul3, "vm.cbc.m3.op", "vm.cbc.m3");
 
-    B.SetInsertPoint(ScWordLoop);
-    PHINode *WI = B.CreatePHI(I32, 2, "vm.sc.wi");
-    WI->addIncoming(B.getInt32(0), ScRecLoop);
-    Value *SrcP = B.CreateInBoundsGEP(CodeTy, Out.Code, {B.getInt32(0), RI, WI},
-                                      "vm.sc.sp");
-    Value *DstP = B.CreateInBoundsGEP(CodeTy, StackCodeAlloca,
-                                      {B.getInt32(0), DstR, WI}, "vm.sc.dp");
-    LoadInst *RW = B.CreateLoad(I32, SrcP, "vm.sc.rw");
-    RW->setAlignment(Align(4));
-    Value *WKey = StackCodeKey;
-    if (UsePathEntangledVpc) {
-      Value *IsB = B.CreateICmpEQ(
-          WI, B.getInt32(RecordBaseOffset + RecordWords), "vm.sc.isb");
-      Value *K1 = B.CreateSelect(IsB, StackPathKeyB, StackCodeKey, "vm.sc.k1");
-      Value *IsA =
-          B.CreateICmpEQ(WI, B.getInt32(RecordBaseOffset - 1u), "vm.sc.isa");
-      WKey = B.CreateSelect(IsA, StackPathKeyA, K1, "vm.sc.wk");
+      BasicBlock *ScPre = B.GetInsertBlock();
+      BasicBlock *ScRecLoop = BasicBlock::Create(C, "vm.sc.rloop", &T);
+      BasicBlock *ScWordLoop = BasicBlock::Create(C, "vm.sc.wloop", &T);
+      BasicBlock *ScRecNext = BasicBlock::Create(C, "vm.sc.rnext", &T);
+      BasicBlock *ScDone = BasicBlock::Create(C, "vm.sc.done", &T);
+      B.CreateBr(ScRecLoop);
+      B.SetInsertPoint(ScRecLoop);
+      PHINode *RI = B.CreatePHI(I32, 2, "vm.sc.ri");
+      RI->addIncoming(B.getInt32(0), ScPre);
+      PHINode *RecCbc = B.CreatePHI(I32, 2, "vm.cbc.rst");
+      RecCbc->addIncoming(CbcInitV, ScPre);
+      Value *RSum = B.CreateAdd(RI, StackBankRotVal[BIdx], "vm.sc.rsum");
+      Value *RWrap = B.CreateSub(RSum, B.getInt32(PhysNumRecords), "vm.sc.rwrap");
+      Value *DstR = B.CreateSelect(
+          B.CreateICmpUGE(RSum, B.getInt32(PhysNumRecords), "vm.sc.rge"), RWrap,
+          RSum, "vm.sc.dr");
+      B.CreateBr(ScWordLoop);
+
+      B.SetInsertPoint(ScWordLoop);
+      PHINode *WI = B.CreatePHI(I32, 2, "vm.sc.wi");
+      WI->addIncoming(B.getInt32(0), ScRecLoop);
+      PHINode *CbcSt = B.CreatePHI(I32, 2, "vm.cbc.st");
+      CbcSt->addIncoming(RecCbc, ScRecLoop);
+      Value *SrcP = B.CreateInBoundsGEP(BankTy[BIdx], BankGVs[BIdx],
+                                        {B.getInt32(0), RI, WI}, "vm.sc.sp");
+      Value *DstP = B.CreateInBoundsGEP(BankTy[BIdx], StackBankAlloca[BIdx],
+                                        {B.getInt32(0), DstR, WI}, "vm.sc.dp");
+      LoadInst *RW = B.CreateLoad(I32, SrcP, "vm.sc.rw");
+      RW->setAlignment(Align(4));
+      // Unwrap compile-time CBC/Feistel chain.
+      Value *CPos = B.CreateAdd(B.CreateMul(RI, CbcRMulV, "vm.cbc.pr"),
+                                B.CreateMul(WI, CbcCMulV, "vm.cbc.pc"),
+                                "vm.cbc.pos");
+      Value *CT0 = B.CreateMul(B.CreateXor(CbcSt, CPos, "vm.cbc.x0"), CbcM1V,
+                               "vm.cbc.t0");
+      Value *CS = B.CreateMul(
+          B.CreateXor(CT0, B.CreateLShr(CT0, B.getInt32(15u), "vm.cbc.sh"),
+                      "vm.cbc.x1"),
+          CbcM2V, "vm.cbc.s");
+      Value *PlainW = B.CreateXor(RW, CS, "vm.cbc.pw");
+      Value *CbcFb = B.CreateXor(CbcSt, PlainW, "vm.cbc.fb");
+      Value *CbcRot = B.CreateCall(
+          Fshl32Fn, {CbcFb, CbcFb, B.getInt32(CP.Rot)}, "vm.cbc.rot");
+      Value *NextCbc =
+          B.CreateAdd(B.CreateMul(CbcRot, CbcM3V, "vm.cbc.m3"), RW, "vm.cbc.nx");
+      CbcSt->addIncoming(NextCbc, ScWordLoop);
+
+      // Re-key cell with position- and record-coupled invocation-dynamic key.
+      Value *WKey = StackCodeKey;
+      if (UsePathEntangledVpc) {
+        if (BIdx == PathBBank) {
+          Value *IsB = B.CreateICmpEQ(WI, B.getInt32(PathBCol), "vm.sc.isb");
+          WKey = B.CreateSelect(IsB, StackPathKeyB, WKey, "vm.sc.k1");
+        }
+        if (BIdx == PathABank) {
+          Value *IsA = B.CreateICmpEQ(WI, B.getInt32(PathACol), "vm.sc.isa");
+          WKey = B.CreateSelect(IsA, StackPathKeyA, WKey, "vm.sc.wk");
+        }
+      }
+      Value *PosM = ComputeStackPosMask(BIdx, RI, WI, StackRowMulVal,
+                                        StackColMulVal, StackPosSaltVal,
+                                        "vm.sc.pm");
+      Value *ReKey = B.CreateXor(WKey, PosM, "vm.sc.rk");
+      StoreInst *SW = B.CreateStore(B.CreateXor(PlainW, ReKey, "vm.sc.ew"), DstP);
+      SW->setAlignment(Align(4));
+      Value *WN = B.CreateAdd(WI, B.getInt32(1), "vm.sc.wn");
+      WI->addIncoming(WN, ScWordLoop);
+      B.CreateCondBr(B.CreateICmpULT(WN, B.getInt32(BankWidth[BIdx]), "vm.sc.wc"),
+                     ScWordLoop, ScRecNext);
+
+      B.SetInsertPoint(ScRecNext);
+      RecCbc->addIncoming(NextCbc, ScRecNext);
+      Value *RN = B.CreateAdd(RI, B.getInt32(1), "vm.sc.rn");
+      RI->addIncoming(RN, ScRecNext);
+      B.CreateCondBr(B.CreateICmpULT(RN, B.getInt32(PhysNumRecords), "vm.sc.rc"),
+                     ScRecLoop, ScDone);
+      B.SetInsertPoint(ScDone);
+      ActiveBankPtr[BIdx] = StackBankAlloca[BIdx];
     }
-    StoreInst *SW = B.CreateStore(B.CreateXor(RW, WKey, "vm.sc.ew"), DstP);
-    SW->setAlignment(Align(4));
-    Value *WN = B.CreateAdd(WI, B.getInt32(1), "vm.sc.wn");
-    WI->addIncoming(WN, ScWordLoop);
-    B.CreateCondBr(B.CreateICmpULT(WN, B.getInt32(PhysRecordWords), "vm.sc.wc"),
-                   ScWordLoop, ScRecNext);
-
-    B.SetInsertPoint(ScRecNext);
-    Value *RN = B.CreateAdd(RI, B.getInt32(1), "vm.sc.rn");
-    RI->addIncoming(RN, ScRecNext);
-    B.CreateCondBr(B.CreateICmpULT(RN, B.getInt32(PhysNumRecords), "vm.sc.rc"),
-                   ScRecLoop, ScDone);
-    B.SetInsertPoint(ScDone);
 
     if (StackNextAlloca && Out.NextTable) {
+      Value *NCbcInitV = EmitI32Param(NextCbc.Init, "vm.ncbc.in.op", "vm.ncbc.in");
+      Value *NCbcRMulV = EmitI32Param(NextCbc.RowMul, "vm.ncbc.rm.op", "vm.ncbc.rm");
+      Value *NCbcM1V = EmitI32Param(NextCbc.Mul1, "vm.ncbc.m1.op", "vm.ncbc.m1");
+      Value *NCbcM2V = EmitI32Param(NextCbc.Mul2, "vm.ncbc.m2.op", "vm.ncbc.m2");
+      Value *NCbcM3V = EmitI32Param(NextCbc.Mul3, "vm.ncbc.m3.op", "vm.ncbc.m3");
       BasicBlock *SnPre = B.GetInsertBlock();
       BasicBlock *SnLoop = BasicBlock::Create(C, "vm.sn.loop", &T);
       BasicBlock *SnDone = BasicBlock::Create(C, "vm.sn.done", &T);
@@ -17141,6 +17462,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.SetInsertPoint(SnLoop);
       PHINode *NI = B.CreatePHI(I32, 2, "vm.sn.i");
       NI->addIncoming(B.getInt32(0), SnPre);
+      PHINode *NCbcSt = B.CreatePHI(I32, 2, "vm.ncbc.st");
+      NCbcSt->addIncoming(NCbcInitV, SnPre);
       Value *NSum = B.CreateAdd(NI, StackNextRotOffVal, "vm.sn.sum");
       Value *NWrap =
           B.CreateSub(NSum, B.getInt32(PhysNumRecords), "vm.sn.wrap");
@@ -17151,8 +17474,25 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *NDst = B.CreateInBoundsGEP(I32, StackNextAlloca, NDstR, "vm.sn.dp");
       LoadInst *NRW = B.CreateLoad(I32, NSrc, "vm.sn.rw");
       NRW->setAlignment(Align(4));
+      Value *NPos = B.CreateMul(NI, NCbcRMulV, "vm.ncbc.pos");
+      Value *NT0 = B.CreateMul(B.CreateXor(NCbcSt, NPos, "vm.ncbc.x0"), NCbcM1V,
+                               "vm.ncbc.t0");
+      Value *NS = B.CreateMul(
+          B.CreateXor(NT0, B.CreateLShr(NT0, B.getInt32(15u), "vm.ncbc.sh"),
+                      "vm.ncbc.x1"),
+          NCbcM2V, "vm.ncbc.s");
+      Value *NPlainW = B.CreateXor(NRW, NS, "vm.ncbc.pw");
+      Value *NFb = B.CreateXor(NCbcSt, NPlainW, "vm.ncbc.fb");
+      Value *NRot = B.CreateCall(
+          Fshl32Fn, {NFb, NFb, B.getInt32(NextCbc.Rot)}, "vm.ncbc.rot");
+      Value *NNextCbc = B.CreateAdd(B.CreateMul(NRot, NCbcM3V, "vm.ncbc.m3"),
+                                    NRW, "vm.ncbc.nx");
+      NCbcSt->addIncoming(NNextCbc, SnLoop);
+      Value *NPosM = ComputeStackNextPosMask(NI, StackNextRowMulVal,
+                                             StackPosSaltVal, "vm.sn.pm");
+      Value *NReKey = B.CreateXor(StackNextKey, NPosM, "vm.sn.rk");
       StoreInst *NSW =
-          B.CreateStore(B.CreateXor(NRW, StackNextKey, "vm.sn.ew"), NDst);
+          B.CreateStore(B.CreateXor(NPlainW, NReKey, "vm.sn.ew"), NDst);
       NSW->setAlignment(Align(4));
       Value *NN = B.CreateAdd(NI, B.getInt32(1), "vm.sn.ni");
       NI->addIncoming(NN, SnLoop);
@@ -17161,7 +17501,6 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       B.SetInsertPoint(SnDone);
       ActiveNextPtr = StackNextAlloca;
     }
-    ActiveCodePtr = StackCodeAlloca;
   }
   // Permuted + affine-XOR encrypted stack context for bytecode-decode keys
   // (`vm.dctx`, `[8 x i32]`) and live per-invocation `ThPhysSlot`/`ThPcKeySlot`
@@ -17238,12 +17577,73 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                       HP.DCtxMul[K], HP.DCtxAdd[K], "vm.dc");
       B.CreateStore(Enc, Slot);
     }
+    if (UseStackBytecode) {
+      StackCtx = DAB.CreateAlloca(ArrayType::get(I32, kVmSCtxSlots), nullptr,
+                                  "vm.sctx");
+      StackCtx->setAlignment(Align(16));
+      Value *SCtxVals[kVmSCtxSlots] = {
+          StackBankRotVal[0] ? StackBankRotVal[0] : B.getInt32(0),
+          StackBankRotVal[1] ? StackBankRotVal[1] : B.getInt32(0),
+          StackBankRotVal[2] ? StackBankRotVal[2] : B.getInt32(0),
+          StackBankRotVal[3] ? StackBankRotVal[3] : B.getInt32(0),
+          StackRowMulVal ? StackRowMulVal : B.getInt32(1),
+          StackColMulVal ? StackColMulVal : B.getInt32(1),
+          StackPosSaltVal ? StackPosSaltVal : B.getInt32(0),
+          StackNextRowMulVal ? StackNextRowMulVal : B.getInt32(1),
+      };
+      for (unsigned K = 0; K != kVmSCtxSlots; ++K) {
+        unsigned Phys = HP.SCtxPerm[K];
+        Value *Slot = B.CreateInBoundsGEP(StackCtx->getAllocatedType(), StackCtx,
+                                          {B.getInt32(0), B.getInt32(Phys)});
+        Value *DynM = B.CreateMul(ThPhysMaskInit, B.getInt32(HP.DCtxDynMul[K]),
+                                  "vm.sc.dynm");
+        Value *Plain = B.CreateXor(SCtxVals[K], DynM, "vm.sc.dynx");
+        Value *Enc = emitVmEncodeScalar(B, Plain, HP.DCtxXor[K], HP.DCtxMul[K],
+                                        HP.DCtxAdd[K], "vm.sc");
+        B.CreateStore(Enc, Slot);
+      }
+    }
   }
   auto LoadDCtx = [&](unsigned Slot, Value *Fallback,
                       const char *Name) -> Value * {
     if (DecodeCtx)
       return emitVmLoadDCtxKey(B, DecodeCtx, Slot, HP, Name);
     return Fallback;
+  };
+  BasicBlock *SCtxCacheBB = nullptr;
+  std::array<Value *, kVmSCtxSlots> SCtxCacheVals = {};
+  auto LoadSCtx = [&](unsigned Slot, Value *Fallback,
+                      const char *Name) -> Value * {
+    if (StackCtx && DecodeCtx) {
+      BasicBlock *CurBB = B.GetInsertBlock();
+      const bool CanCache =
+          CurBB && Slot < kVmSCtxSlots && B.GetInsertPoint() == CurBB->end();
+      if (CanCache) {
+        if (CurBB != SCtxCacheBB) {
+          SCtxCacheBB = CurBB;
+          SCtxCacheVals = {};
+        }
+        if (SCtxCacheVals[Slot])
+          return SCtxCacheVals[Slot];
+      }
+      Value *Val = emitVmLoadSCtxKey(B, StackCtx, DecodeCtx, Slot, HP, Name);
+      if (CanCache)
+        SCtxCacheVals[Slot] = Val;
+      return Val;
+    }
+    return Fallback;
+  };
+  auto EmitStackPosMask = [&](uint32_t BankIdx, Value *RoRow, Value *ColVal,
+                              const char *Tag) -> Value * {
+    Value *RM = LoadSCtx(4u, StackRowMulVal, "vm.sc.ld.rm");
+    Value *CM = LoadSCtx(5u, StackColMulVal, "vm.sc.ld.cm");
+    Value *PS = LoadSCtx(6u, StackPosSaltVal, "vm.sc.ld.ps");
+    return ComputeStackPosMask(BankIdx, RoRow, ColVal, RM, CM, PS, Tag);
+  };
+  auto EmitStackNextPosMask = [&](Value *RoRow, const char *Tag) -> Value * {
+    Value *NRM = LoadSCtx(7u, StackNextRowMulVal, "vm.sn.ld.rm");
+    Value *PS = LoadSCtx(6u, StackPosSaltVal, "vm.sn.ld.ps");
+    return ComputeStackNextPosMask(RoRow, NRM, PS, Tag);
   };
   auto StoreThPhys = [&](Value *PhysVal, Value *CachedPM = nullptr) {
     if (DecodeCtx) {
@@ -17414,19 +17814,62 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         ConstantInt::get(I64, ThTagAddC), "vm.thtg.ka");
     return B.CreateXor(Raw, Mask, "vm.thtg.dec");
   };
-  auto DeriveRowFromPhys = [&](Value *PhysVal, const char *Name) -> Value * {
-    Value *RowPhys = PhysVal;
-    if (UseStackBytecode && StackCodeAlloca) {
-      Value *Rot = LoadDCtx(8, StackRotOffVal, "vm.dc.srot");
-      Value *Sum = B.CreateAdd(PhysVal, Rot, "vm.sr.add");
-      Value *Wrap = B.CreateSub(Sum, B.getInt32(PhysNumRecords), "vm.sr.sub");
-      RowPhys = B.CreateSelect(
-          B.CreateICmpUGE(Sum, B.getInt32(PhysNumRecords), "vm.sr.ge"), Wrap,
-          Sum, "vm.sr.phys");
+  BasicBlock *BankRowCacheBB = nullptr;
+  Value *BankRowCachePhys = nullptr;
+  std::array<std::pair<Value *, Value *>, kVmMaxSoABanks> BankRowCache = {};
+  Value *DispPhysSlot = nullptr;
+  std::array<std::pair<Value *, Value *>, kVmMaxSoABanks> DispBankRow = {};
+  auto DeriveBankRowWithRoRow = [&](uint32_t BankIdx, Value *PhysVal,
+                                    const char *Name)
+      -> std::pair<Value *, Value *> {
+    if (!UseThreadedDispatch && UseSoABanks && DispPhysSlot &&
+        PhysVal == DispPhysSlot && BankIdx < kVmMaxSoABanks &&
+        DispBankRow[BankIdx].first)
+      return DispBankRow[BankIdx];
+    BasicBlock *CurBB = B.GetInsertBlock();
+    const bool CanCache = CurBB && BankIdx < kVmMaxSoABanks &&
+                          B.GetInsertPoint() == CurBB->end();
+    if (CanCache) {
+      if (CurBB != BankRowCacheBB || PhysVal != BankRowCachePhys) {
+        BankRowCacheBB = CurBB;
+        BankRowCachePhys = PhysVal;
+        BankRowCache = {};
+      }
+      if (BankRowCache[BankIdx].first)
+        return BankRowCache[BankIdx];
     }
-    return B.CreateInBoundsGEP(
-        CodeTy, ActiveCodePtr,
-        {B.getInt32(0), RowPhys, B.getInt32(RecordBaseOffset)}, Name);
+    Value *RoRow = PhysVal;
+    if (UseSoABanks && BankRoRot[BankIdx] != 0u) {
+      Value *Sum = B.CreateAdd(RoRow, B.getInt32(BankRoRot[BankIdx]),
+                               std::string(Name) + ".ra");
+      Value *Wrap = B.CreateSub(Sum, B.getInt32(PhysNumRecords),
+                                std::string(Name) + ".rw");
+      RoRow = B.CreateSelect(
+          B.CreateICmpUGE(Sum, B.getInt32(PhysNumRecords),
+                          std::string(Name) + ".rg"),
+          Wrap, Sum, std::string(Name) + ".rr");
+    }
+    Value *RowIdx = RoRow;
+    if (UseStackBytecode && StackBankAlloca[BankIdx]) {
+      Value *Rot = LoadSCtx(BankIdx, StackBankRotVal[BankIdx], "vm.dc.srot");
+      Value *Sum = B.CreateAdd(RoRow, Rot, std::string(Name) + ".sa");
+      Value *Wrap = B.CreateSub(Sum, B.getInt32(PhysNumRecords),
+                                std::string(Name) + ".sw");
+      RowIdx = B.CreateSelect(
+          B.CreateICmpUGE(Sum, B.getInt32(PhysNumRecords),
+                          std::string(Name) + ".sg"),
+          Wrap, Sum, std::string(Name) + ".sr");
+    }
+    uint32_t ColBias = UseSoABanks ? 0u : RecordBaseOffset;
+    Value *Ptr = B.CreateInBoundsGEP(
+        BankTy[BankIdx], ActiveBankPtr[BankIdx],
+        {B.getInt32(0), RowIdx, B.getInt32(ColBias)}, Name);
+    if (CanCache)
+      BankRowCache[BankIdx] = {Ptr, RoRow};
+    return {Ptr, RoRow};
+  };
+  auto DeriveRowFromPhys = [&](Value *PhysVal, const char *Name) -> Value * {
+    return DeriveBankRowWithRoRow(0u, PhysVal, Name).first;
   };
   if (UsePathEntangledVpc && InitPathVal)
     StoreThPath(InitPathVal);
@@ -18040,13 +18483,35 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   }
   Value *DispRowPtrOrig = DeriveRowFromPhys(PhysSlot, "vm.row");
   DispatchRowPtr = DispRowPtrOrig;
+  DispPhysSlot = PhysSlot;
+  if (!UseThreadedDispatch && UseSoABanks) {
+    DispBankRow[0] = {DispRowPtrOrig, BankRowCache[0].second ? BankRowCache[0].second : PhysSlot};
+    for (uint32_t BIdx = 1u; BIdx != NumBanks; ++BIdx)
+      DispBankRow[BIdx] = DeriveBankRowWithRoRow(BIdx, PhysSlot, "vm.drow");
+  }
   auto ReadPathKeyAt = [&](Value *PhysIdx32, Value *RowPtrOrNull,
                            const char *Tag) -> Value * {
-    Value *RowPtr =
-        RowPtrOrNull ? RowPtrOrNull : DeriveRowFromPhys(PhysIdx32, Tag);
-    Value *PtrA = B.CreateInBoundsGEP(I32, RowPtr, B.getInt32(-1), Tag);
-    Value *PtrB =
-        B.CreateInBoundsGEP(I32, RowPtr, B.getInt32(RecordWords), Tag);
+    Value *PtrA = nullptr;
+    Value *PtrB = nullptr;
+    Value *RoRowA = PhysIdx32;
+    Value *RoRowB = PhysIdx32;
+    if (UseSoABanks) {
+      auto [RowA, RRA] = DeriveBankRowWithRoRow(PathABank, PhysIdx32, Tag);
+      RoRowA = RRA;
+      PtrA = PathACol == 0u ? RowA
+                            : B.CreateInBoundsGEP(I32, RowA,
+                                                  B.getInt32(PathACol), Tag);
+      auto [RowB, RRB] = DeriveBankRowWithRoRow(PathBBank, PhysIdx32, Tag);
+      RoRowB = RRB;
+      PtrB = PathBCol == 0u ? RowB
+                            : B.CreateInBoundsGEP(I32, RowB,
+                                                  B.getInt32(PathBCol), Tag);
+    } else {
+      Value *RowPtr =
+          RowPtrOrNull ? RowPtrOrNull : DeriveRowFromPhys(PhysIdx32, Tag);
+      PtrA = B.CreateInBoundsGEP(I32, RowPtr, B.getInt32(-1), Tag);
+      PtrB = B.CreateInBoundsGEP(I32, RowPtr, B.getInt32(RecordWords), Tag);
+    }
     LoadInst *RawA = B.CreateLoad(I32, PtrA, Tag);
     RawA->setAlignment(Align(4));
     LoadInst *RawB = B.CreateLoad(I32, PtrB, Tag);
@@ -18061,8 +18526,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           B.CreateMul(PDA, B.getInt32(StackPathBMul), Tag),
           B.getInt32(StackPathBAdd), Tag);
       Value *PKB = B.CreateXor(SCK, PDB, Tag);
-      WordA = B.CreateXor(RawA, PKA, Tag);
-      WordB = B.CreateXor(RawB, PKB, Tag);
+      Value *PosA =
+          EmitStackPosMask(PathABank, RoRowA, B.getInt32(PathACol), "vm.pa");
+      Value *PosB =
+          EmitStackPosMask(PathBBank, RoRowB, B.getInt32(PathBCol), "vm.pb");
+      WordA = B.CreateXor(RawA, B.CreateXor(PKA, PosA, Tag), Tag);
+      WordB = B.CreateXor(RawB, B.CreateXor(PKB, PosB, Tag), Tag);
     }
     Value *TA0 = B.CreateMul(
         B.CreateXor(B.CreateMul(PhysIdx32, PathStrideVal, Tag), PathBaseVal,
@@ -18129,14 +18598,56 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   };
   std::vector<uint16_t> EmittedHandlerFieldMask(P.Handlers.size(), 1u);
   unsigned CurEmitHandlerIdx = UINT32_MAX;
+  auto LoadOpcodeRawAt = [&](Value *PhysIdx32, Value *Row0OrNull,
+                             const char *Tag) -> Value * {
+    uint32_t OpBank = FieldBank[0];
+    uint32_t OpCol = FieldCol[0];
+    Value *RowPtr = nullptr;
+    Value *RoRow = PhysIdx32;
+    if (UseSoABanks) {
+      auto [RP, RR] = DeriveBankRowWithRoRow(OpBank, PhysIdx32, Tag);
+      RowPtr = RP;
+      RoRow = RR;
+    } else {
+      RowPtr = Row0OrNull ? Row0OrNull : DeriveRowFromPhys(PhysIdx32, Tag);
+    }
+    Value *Ptr = (UseSoABanks && OpCol > 0u)
+                     ? B.CreateInBoundsGEP(I32, RowPtr, {B.getInt32(OpCol)},
+                                           std::string(Tag) + ".op")
+                     : RowPtr;
+    Value *Raw = B.CreateLoad(I32, Ptr, Tag);
+    if (UseStackBytecode && StackBankAlloca[OpBank]) {
+      Value *PosM =
+          EmitStackPosMask(OpBank, RoRow, B.getInt32(OpCol), "vm.op.pm");
+      Raw = B.CreateXor(Raw, PosM, std::string(Tag) + ".sp");
+    }
+    return Raw;
+  };
   auto Field = [&](unsigned N) -> Value * {
     if (CurEmitHandlerIdx < EmittedHandlerFieldMask.size() && N < RecordWords)
       EmittedHandlerFieldMask[CurEmitHandlerIdx] |=
           static_cast<uint16_t>(1u << N);
-    Value *Ptr = N == 0 ? DispatchRowPtr
-                        : B.CreateInBoundsGEP(I32, DispatchRowPtr,
-                                              {B.getInt32(N)}, "vm.field");
+    uint32_t BIdx = FieldBank[N];
+    uint32_t Col = FieldCol[N];
+    Value *Ptr = nullptr;
+    Value *RoRow = CurPhysSlot;
+    if (UseSoABanks) {
+      auto [RowPtr, RR] = DeriveBankRowWithRoRow(BIdx, CurPhysSlot, "vm.bf");
+      RoRow = RR;
+      Ptr = Col == 0u ? RowPtr
+                      : B.CreateInBoundsGEP(I32, RowPtr, {B.getInt32(Col)},
+                                            "vm.field");
+    } else {
+      Ptr = N == 0 ? DispatchRowPtr
+                   : B.CreateInBoundsGEP(I32, DispatchRowPtr, {B.getInt32(N)},
+                                         "vm.field");
+    }
     Value *Word = B.CreateLoad(I32, Ptr, "vm.word");
+    if (UseStackBytecode && StackBankAlloca[BIdx]) {
+      Value *PosM =
+          EmitStackPosMask(BIdx, RoRow, B.getInt32(Col), "vm.fld.pm");
+      Word = B.CreateXor(Word, PosM, "vm.word.sp");
+    }
     if (P.EnableKeyedBytecode) {
       Value *Slot =
           N == 0 ? DispatchPcKey
@@ -18159,7 +18670,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
     if (!InlineAllVRegAccess && EmittedInlineRead && PoolCtxInitAnchor &&
-        DispatchRowPtr && !CurrentHandlerInLoop &&
+        DispatchRowPtr && !CurrentHandlerInLoop && !UseStackBytecode &&
         (W == 8 || W == 16 || W == 32 || W == 64)) {
       unsigned Variant =
           M.getFunction(vmReadFieldHelperName(W, 0))
@@ -18177,6 +18688,14 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Out.CreatedVmHelpers.push_back(FReadFn);
       Value *KeyPc32 = DispatchPcKey ? DispatchPcKey : B.getInt32(0);
       Value *FieldIdx32 = B.getInt32(FieldIdx);
+      uint32_t PhysColIdx = UseSoABanks ? FieldCol[FieldIdx] : FieldIdx;
+      Value *PackedField32 = B.getInt32((PhysColIdx << 16u) | FieldIdx);
+      Value *RowArg =
+          UseSoABanks
+              ? DeriveBankRowWithRoRow(FieldBank[FieldIdx], CurPhysSlot,
+                                       "vm.rf.row")
+                    .first
+              : DispatchRowPtr;
       Value *BaseK32 = (P.EnableKeyedBytecode && BaseKeyVal)
                            ? EffBaseKey()
                            : ConstantInt::get(I32, 0);
@@ -18186,8 +18705,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                             BaseK32, SaltN, HP);
       CallInst *Res = B.CreateCall(
           FReadFn,
-          permuteVmReadFieldArgs(Variant, GetPoolCtx(N), DispatchRowPtr,
-                                 FieldIdx32, KeyPc32),
+          permuteVmReadFieldArgs(Variant, GetPoolCtx(N), RowArg, PackedField32,
+                                 KeyPc32),
           "vm.rd");
       Res->setCallingConv(CallingConv::Fast);
       Value *Raw0 = B.CreateExtractValue(Res, {0}, "vm.rd.o0");
@@ -18230,7 +18749,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *NextRaw = B.CreateLoad(I32, NextPtr, "vm.next.raw");
     if (UseStackBytecode && StackNextAlloca) {
       Value *ND = LoadDCtx(10, StackNextDeltaVal, "vm.dc.snd");
-      NextRaw = B.CreateXor(NextRaw, ND, "vm.next.sk");
+      Value *NPosM = EmitStackNextPosMask(CurPhysSlot, "vm.next.pm");
+      NextRaw = B.CreateXor(NextRaw, B.CreateXor(ND, NPosM, "vm.next.rk"),
+                            "vm.next.sk");
     }
     Value *NextSlot0 = B.CreateAdd(DispatchPcKey, NextSaltVal, "vm.next.slot0");
     Value *NextSlot =
@@ -18347,7 +18868,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     // Polymorphic per-handler-tail opcode decode with a unique seeded 32-bit
     // salt across a pure register barrier so LLVM BranchFolding/TailMerge
     // retains distinct indirectbr instructions per handler.
-    Value *RawOp = B.CreateLoad(I32, NextRow, "vm.th.word");
+    Value *RawOp = LoadOpcodeRawAt(SafePhys, NextRow, "vm.th.word");
     uint32_t SiteSalt = static_cast<uint32_t>(nextRandom(ThreadSeed)) | 1u;
     Value *SaltVal = B.getInt32(SiteSalt);
     Value *OpUnx = nullptr;
@@ -18455,7 +18976,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   if (UseIndirectDispatch) {
     Value *OpUnx = nullptr;
     if (OpCombinedXorVal) {
-      Value *RawOp = B.CreateLoad(I32, DispRowPtrOrig, "vm.word");
+      Value *RawOp = LoadOpcodeRawAt(PhysSlot, DispRowPtrOrig, "vm.word");
       Value *MaskVal = B.CreateXor(PcKey, EffOpCombined(), "vm.op.cmask");
       OpUnx = B.CreateXor(RawOp, MaskVal, "vm.op.unx");
       if (DispatchTagMask)
@@ -21018,11 +21539,33 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       unsigned SwW = cast<IntegerType>(H.Ty)->getBitWidth();
       auto DecodeDenseSlot = [&](Value *SW, const char *Suffix) -> Value * {
         // Always index the current handler's bytecode row and PC key
-        // (DispatchRowPtr / DispatchPcKey), never vm.dispatch's stale
-        // PhysSlot / PcKey which go stale across direct-threaded edges.
-        Value *TPtr = B.CreateInBoundsGEP(I32, DispatchRowPtr, SW,
-                                          Twine("vm.swd.ptr") + Suffix);
-        Value *Raw = B.CreateLoad(I32, TPtr, Twine("vm.swd.raw") + Suffix);
+        // (CurPhysSlot / DispatchPcKey), never vm.dispatch's stale values
+        // across direct-threaded edges.
+        Value *Raw = nullptr;
+        if (UseSoABanks) {
+          auto [Row2, RoRow2] =
+              DeriveBankRowWithRoRow(2u, CurPhysSlot, "vm.swd.row");
+          Value *Col = B.CreateAdd(
+              B.CreateSub(SW, B.getInt32(4u), Twine("vm.swd.c0") + Suffix),
+              B.getInt32(SwitchDenseB2Base), Twine("vm.swd.col") + Suffix);
+          Value *TPtr =
+              B.CreateInBoundsGEP(I32, Row2, Col, Twine("vm.swd.ptr") + Suffix);
+          Raw = B.CreateLoad(I32, TPtr, Twine("vm.swd.raw") + Suffix);
+          if (UseStackBytecode && StackBankAlloca[2]) {
+            Value *PosM = EmitStackPosMask(2u, RoRow2, Col, "vm.swd.pm");
+            Raw = B.CreateXor(Raw, PosM, Twine("vm.swd.sp") + Suffix);
+          }
+        } else {
+          Value *TPtr = B.CreateInBoundsGEP(I32, DispatchRowPtr, SW,
+                                            Twine("vm.swd.ptr") + Suffix);
+          Raw = B.CreateLoad(I32, TPtr, Twine("vm.swd.raw") + Suffix);
+          if (UseStackBytecode && StackBankAlloca[0]) {
+            Value *Col = B.CreateAdd(SW, B.getInt32(RecordBaseOffset),
+                                     Twine("vm.swd.col") + Suffix);
+            Value *PosM = EmitStackPosMask(0u, CurPhysSlot, Col, "vm.swd.pm");
+            Raw = B.CreateXor(Raw, PosM, Twine("vm.swd.sp") + Suffix);
+          }
+        }
         Value *Off = B.CreateMul(SW, B.getInt32(FieldStride),
                                  Twine("vm.swd.off") + Suffix);
         Value *Slot0 =
@@ -22157,9 +22700,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // Upgrade 5C: Unconditionally volatile-zeroize the stack bytecode window on
   // EVERY function exit (`ReturnInst` / `ResumeInst`), preventing dead-store
   // elimination and leaving zero bytecode on the stack after invocation.
-  if ((UseStackBytecode && StackCodeAlloca) || DecodeCtx) {
-    const uint64_t CodeBytes =
-        static_cast<uint64_t>(PhysNumRecords) * PhysRecordWords * 4u;
+  if ((UseStackBytecode && StackBankAlloca[0]) || DecodeCtx || StackCtx) {
     const uint64_t NextBytes = static_cast<uint64_t>(PhysNumRecords) * 4u;
     Function *MemsetFn = Intrinsic::getOrInsertDeclaration(
         &M, Intrinsic::memset_inline, {PointerType::get(C, 0), I64});
@@ -22167,15 +22708,28 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Instruction *Term = BB.getTerminator();
       if (isa_and_nonnull<ReturnInst, ResumeInst>(Term)) {
         IRBuilder<> ZB(Term);
-        if (UseStackBytecode && StackCodeAlloca) {
-          ZB.CreateCall(MemsetFn,
-                        {StackCodeAlloca, ZB.getInt8(0),
-                         ConstantInt::get(I64, CodeBytes), ZB.getInt1(true)});
+        if (UseStackBytecode) {
+          for (uint32_t BIdx = 0; BIdx != NumBanks; ++BIdx) {
+            if (StackBankAlloca[BIdx]) {
+              const uint64_t BankBytes =
+                  static_cast<uint64_t>(PhysNumRecords) * BankWidth[BIdx] * 4u;
+              ZB.CreateCall(MemsetFn,
+                            {StackBankAlloca[BIdx], ZB.getInt8(0),
+                             ConstantInt::get(I64, BankBytes), ZB.getInt1(true)});
+            }
+          }
           if (StackNextAlloca) {
             ZB.CreateCall(MemsetFn,
                           {StackNextAlloca, ZB.getInt8(0),
                            ConstantInt::get(I64, NextBytes), ZB.getInt1(true)});
           }
+        }
+        if (StackCtx) {
+          ZB.CreateCall(
+              MemsetFn,
+              {StackCtx, ZB.getInt8(0),
+               ConstantInt::get(I64, static_cast<uint64_t>(kVmSCtxSlots) * 4u),
+               ZB.getInt1(true)});
         }
         if (DecodeCtx) {
           ZB.CreateCall(
@@ -25578,7 +26132,7 @@ static int32_t lyra_virtualize_function_impl(
                                 ? 112000u
                                 : (EnableThreadedDispatch
                                        ? 52000u
-                                       : (EnableOpaqueDispatch ? 8192u : 4096u));
+                                       : (EnableOpaqueDispatch ? 10240u : 4096u));
   if (Added > MaxAdded)
     return Skip(GrowthBudget);
   if (C.ThreadedDispatchInvalid || verifyFunction(*C.Body, &errs()))
@@ -26777,8 +27331,13 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     Value *OutM = XB.CreateXor(
         XB.CreateMul(SaltArg, ConstantInt::get(I64, OutMaskMul)),
         ConstantInt::get(I64, OutMaskSalt), "vx.om");
-    Value *RA2 = XB.CreateXor(RA, OutM, "vx.ra2");
-    Value *RB2 = XB.CreateXor(RB, OutM, "vx.rb2");
+    // Convert VM-internal Boolean return shares `(RA, RB)` into additive
+    // IoFrame shares `(RA2, RB2)` (`RA2 + RB2 == RetPlain mod 2^64`) so
+    // `CtxKey`-entangled entry stubs can distributively re-encode returns
+    // without ever materializing plaintext return values in native code.
+    Value *RetVal = XB.CreateXor(RA, RB, "vx.rv");
+    Value *RA2 = XB.CreateAdd(RetVal, OutM, "vx.ra2");
+    Value *RB2 = XB.CreateSub(ConstantInt::get(I64, 0), OutM, "vx.rb2");
     Value *RetEncA = XB.CreateAdd(
         XB.CreateMul(RA2, ConstantInt::get(I64, IoRetMulA), "vx.ea0"),
         ConstantInt::get(I64, IoRetAddA), "vx.ea");
@@ -26856,6 +27415,19 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
           Value *Bv = UB.CreateMul(
               UB.CreateXor(EncBv, BKey, "vu.db0"),
               ConstantInt::get(I64, IoInvMulB[P]), "vu.db");
+          if (PTy->isIntegerTy() &&
+              cast<IntegerType>(PTy)->getBitWidth() >= 2) {
+            // Recombine additive IoFrame input shares inside the virtualized
+            // shared engine (masked VM `add`) and re-mask into fresh Boolean
+            // shares for `VsArgA`/`VsArgB` (keeping VCall untouched).
+            Value *ReM = UB.CreateXor(
+                UB.CreateMul(SaltArg, ConstantInt::get(I64, NextRng() | 1u),
+                             "vu.rm0"),
+                ConstantInt::get(I64, NextRng() | 1u), "vu.rm");
+            Value *Plain64 = UB.CreateAdd(Av, Bv, "vu.add");
+            Av = UB.CreateXor(Plain64, ReM, "vu.ba");
+            Bv = ReM;
+          }
           UB.CreateStore(
               Av, UB.CreateInBoundsGEP(VsArgA->getAllocatedType(), VsArgA,
                                        {UB.getInt32(0), UB.getInt32(0),
@@ -27450,6 +28022,10 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
     StubSalt = emitSharedScalarBarrier(SB, StubSalt, CanBarrier, "vs.salt");
 
     // Pack arguments directly into 2-share masked `(A, B)` slots in IoFrame.
+    // Integer arguments (`W >= 2`) use additive shares (`ShareA + ShareB == W64`)
+    // with a zero-coexistence `=r,0,r` fence so `lyra_entangle_vm_boundaries`
+    // can fuse `CtxKey` decoding directly into masked `IoFrame` shares without
+    // ever materializing plaintext arguments in native stub code.
     for (unsigned P = 0; P != F->arg_size(); ++P) {
       Argument *A = F->getArg(P);
       if (A->getType()->isPointerTy()) {
@@ -27457,20 +28033,43 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
             A, SB.CreateInBoundsGEP(IoFrameTy, IoFrame,
                                     {SB.getInt32(0), SB.getInt32(12 + P)}));
       } else {
-        Value *W64 = emitWidenToI64(SB, A, "vs.p64");
+        Value *W64 = emitWidenToI64(SB, A, "vs.p64." + std::to_string(P));
         Value *Mask = SB.CreateXor(
             SB.CreateMul(StubSalt, ConstantInt::get(I64, StubArgMul[P])),
             ConstantInt::get(I64, StubArgSalt[P]), "vs.pm");
-        Value *ShareA = SB.CreateXor(W64, Mask, "vs.pa");
-        Value *EncA = SB.CreateAdd(
-            SB.CreateMul(ShareA, ConstantInt::get(I64, IoMulA[P]), "vs.ea0"),
-            ConstantInt::get(I64, IoAddA[P]), "vs.ea");
+        const bool UseAddIo =
+            A->getType()->isIntegerTy() &&
+            cast<IntegerType>(A->getType())->getBitWidth() >= 2;
+        Value *ShareA =
+            UseAddIo ? SB.CreateAdd(W64, Mask, "vs.pa." + std::to_string(P))
+                     : SB.CreateXor(W64, Mask, "vs.pa." + std::to_string(P));
+        Value *EncA = emitSharedScalarBarrier(
+            SB,
+            SB.CreateAdd(
+                SB.CreateMul(ShareA, ConstantInt::get(I64, IoMulA[P]), "vs.ea0"),
+                ConstantInt::get(I64, IoAddA[P]), "vs.ea"),
+            CanBarrier, "vs.eab");
+        Value *MaskOrd = Mask;
+        if (UseAddIo && CanBarrier) {
+          FunctionType *OrdTy = FunctionType::get(I64, {I64, I64}, false);
+          InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
+          CallInst *CI = SB.CreateCall(OrdAsm, {Mask, EncA}, "vs.mord");
+          CI->setDoesNotThrow();
+          CI->addFnAttr(Attribute::WillReturn);
+          CI->setMemoryEffects(MemoryEffects::none());
+          MaskOrd = CI;
+        }
+        Value *ShareB =
+            UseAddIo
+                ? SB.CreateSub(ConstantInt::get(I64, 0), MaskOrd,
+                               "vs.pb." + std::to_string(P))
+                : MaskOrd;
         Value *BKey = SB.CreateAdd(
             SB.CreateMul(StubSalt, ConstantInt::get(I64, IoSaltMul[P]),
                          "vs.bk0"),
             ConstantInt::get(I64, IoAddB[P]), "vs.bk");
         Value *EncB = SB.CreateXor(
-            SB.CreateMul(Mask, ConstantInt::get(I64, IoMulB[P]), "vs.eb0"),
+            SB.CreateMul(ShareB, ConstantInt::get(I64, IoMulB[P]), "vs.eb0"),
             BKey, "vs.eb");
         SB.CreateStore(
             EncA,
@@ -27534,7 +28133,7 @@ extern "C" int32_t lyra_virtualize_shared_cluster(
               ConstantInt::get(I64, OutTagSalt), "vs.etag0"),
           ConstantInt::get(I64, HopTagXor), "vs.etag");
       Value *TagDelta = SB.CreateXor(EngCall, ExpTag, "vs.td");
-      Value *Ret64 = SB.CreateXor(SB.CreateXor(RA, RB, "vs.ret64"), TagDelta,
+      Value *Ret64 = SB.CreateXor(SB.CreateAdd(RA, RB, "vs.ret64"), TagDelta,
                                   "vs.retf");
       SB.CreateRet(emitNarrowFromI64(SB, Ret64, RTy, "vs.ret"));
     }
@@ -27744,6 +28343,30 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
     Value *DeltaMix = CB.CreateMul(CtxDelta, ConstantInt::get(I64, CorruptOdd),
                                    "ctx.dmix");
 
+    const bool IsSharedStub = NewF->hasFnAttribute("lyra.vm.entry_stub");
+    auto CanWidthBar = [&](unsigned Bits) -> bool {
+      return CanBarrier &&
+             (Bits == 8u || Bits == 16u || Bits == 32u || Bits == 64u);
+    };
+    auto OrderAfterCtx = [&](IRBuilder<> &OB, Value *Val, Value *Dep,
+                             const Twine &Name) -> Value * {
+      if (!CanBarrier || !Val->getType()->isIntegerTy() ||
+          !Dep->getType()->isIntegerTy())
+        return Val;
+      unsigned VW = cast<IntegerType>(Val->getType())->getBitWidth();
+      unsigned DW = cast<IntegerType>(Dep->getType())->getBitWidth();
+      if (!CanWidthBar(VW) || !CanWidthBar(DW))
+        return Val;
+      FunctionType *OTy = FunctionType::get(
+          Val->getType(), {Val->getType(), Dep->getType()}, false);
+      InlineAsm *OAsm = InlineAsm::get(OTy, "", "=r,0,r", false);
+      CallInst *CI = OB.CreateCall(OAsm, {Val, Dep}, Name);
+      CI->setDoesNotThrow();
+      CI->addFnAttr(Attribute::WillReturn);
+      CI->setMemoryEffects(MemoryEffects::none());
+      return CI;
+    };
+
     for (unsigned P = 0; P != OldF->arg_size(); ++P) {
       Argument *Arg = NewF->getArg(P);
       Type *PTy = Arg->getType();
@@ -27757,6 +28380,67 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
       Value *CtxMixT = emitNarrowFromI64(CB, CtxMix, PTy, "ctx.amt");
       Value *DeltaT = emitNarrowFromI64(CB, DeltaMix, PTy, "ctx.dt");
       Value *Unx = CB.CreateXor(Arg, CtxMixT, "ctx.ux");
+
+      // Target J: On shared-engine entry stubs (`lyra.vm.entry_stub`), fuse
+      // `CtxKey` argument decoding directly into additive `IoFrame` shares
+      // (`(Unx + PreM * M_P) * M_P^-1 == Plain + PreM`, `-PreM`) so plaintext
+      // arguments NEVER materialize at any native PC inside the adapter stub!
+      BinaryOperator *PackA = nullptr;
+      BinaryOperator *PackB = nullptr;
+      if (IsSharedStub) {
+        std::string PaName = "vs.pa." + std::to_string(P);
+        std::string PbName = "vs.pb." + std::to_string(P);
+        for (Instruction &Inst : *OrigEntry) {
+          if (auto *BO = dyn_cast<BinaryOperator>(&Inst)) {
+            if (BO->getOpcode() == Instruction::Add &&
+                BO->getName().starts_with(PaName))
+              PackA = BO;
+            else if (BO->getOpcode() == Instruction::Sub &&
+                     BO->getName().starts_with(PbName))
+              PackB = BO;
+          }
+        }
+      }
+      if (PackA && PackB) {
+        uint64_t PreMul = NextRng() | 1u;
+        uint64_t PreSalt = NextRng() | 1u;
+        Value *PreM64 = CB.CreateXor(
+            CB.CreateMul(CtxArg, ConstantInt::get(I64, PreMul), "ctx.pm0"),
+            ConstantInt::get(I64, PreSalt), "ctx.pm1");
+        Value *PreM = emitSharedScalarBarrier(
+            CB, emitNarrowFromI64(CB, PreM64, PTy, "ctx.pmt"), CanWidthBar(W),
+            "ctx.pm");
+        uint64_t MaskW = W >= 64 ? ~uint64_t{0} : ((uint64_t{1} << W) - 1u);
+        uint64_t ArgMulW = (ArgOddMul[P] & MaskW) | 1u;
+        Value *PreScaled =
+            CB.CreateMul(PreM, ConstantInt::get(PTy, ArgMulW), "ctx.ps");
+        Value *UnxMasked = emitSharedScalarBarrier(
+            CB, CB.CreateAdd(Unx, PreScaled, "ctx.um0"), CanWidthBar(W),
+            "ctx.umb");
+        Value *AddA = emitSharedScalarBarrier(
+            CB,
+            CB.CreateAdd(
+                CB.CreateMul(UnxMasked, ConstantInt::get(PTy, MulInv), "ctx.aa0"),
+                DeltaT, "ctx.aa"),
+            CanWidthBar(W), "ctx.aab");
+        Value *PreMOrd = OrderAfterCtx(CB, PreM, AddA, "ctx.pm.ord");
+        Value *AddB = emitSharedScalarBarrier(
+            CB, CB.CreateSub(ConstantInt::get(PTy, 0), PreMOrd, "ctx.ab"),
+            CanWidthBar(W), "ctx.abb");
+        Value *AddA64 = emitWidenToI64(CB, AddA, "ctx.aa64");
+        Value *AddB64 = emitWidenToI64(CB, AddB, "ctx.ab64");
+        Instruction *OldW64 = dyn_cast<Instruction>(PackA->getOperand(0));
+        PackA->setOperand(0, AddA64);
+        // Fence AddB64 after EncA (via MaskOrd already fenced after EncA).
+        IRBuilder<> PB(PackB);
+        Value *AddBOrd =
+            OrderAfterCtx(PB, AddB64, PackB->getOperand(1), "ctx.ab.ord");
+        PackB->setOperand(0, AddBOrd);
+        if (OldW64 && OldW64->use_empty())
+          OldW64->eraseFromParent();
+        continue;
+      }
+
       Value *Dec = CB.CreateXor(
           CB.CreateMul(Unx, ConstantInt::get(PTy, MulInv), "ctx.um"), DeltaT,
           "ctx.dec");
@@ -27773,7 +28457,7 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
     // If NewF is a shared-engine entry stub, fold CtxDelta directly into the
     // engine's `StubSalt` argument so an invalid CtxKey silently corrupts the
     // shared VM's RegSaltVal and CurPathVal!
-    if (NewF->hasFnAttribute("lyra.vm.entry_stub")) {
+    if (IsSharedStub) {
       for (BasicBlock &BB : *NewF) {
         if (&BB == CtxEntry)
           continue;
@@ -27824,6 +28508,55 @@ extern "C" int32_t lyra_entangle_vm_caller_boundaries(
               RB.CreateMul(CtxArg, ConstantInt::get(I64, RetCtxSalt)),
               ConstantInt::get(I64, RetOddMul), "ctx.rm");
           Value *RCtxMixT = emitNarrowFromI64(RB, RCtxMix, RTy, "ctx.rmt");
+
+          // Target J: Distributive zero-plaintext return encoding for
+          // shared-engine entry stubs: encode additive IoFrame shares
+          // `(RA, RB)` directly into `((RA+TD+DeltaR)*RMul + RB*RMul) ^ RCtxMixT`
+          // with a `=r,0,r` zero-coexistence fence so plaintext return values
+          // never exist in native adapter stub code.
+          Instruction *NarrowInst = dyn_cast<TruncInst>(RV);
+          Value *RetFVal = NarrowInst ? NarrowInst->getOperand(0) : RV;
+          auto *RetFBO = dyn_cast<BinaryOperator>(RetFVal);
+          BinaryOperator *RetSumBO =
+              (IsSharedStub && RetFBO &&
+               RetFBO->getOpcode() == Instruction::Xor &&
+               RetFBO->getName().starts_with("vs.retf"))
+                  ? dyn_cast<BinaryOperator>(RetFBO->getOperand(0))
+                  : nullptr;
+          if (RetSumBO && RetSumBO->getOpcode() == Instruction::Add &&
+              RetSumBO->getName().starts_with("vs.ret64")) {
+            Instruction *AnchorBefore = RetSumBO->getPrevNode();
+            Value *RA64 = RetSumBO->getOperand(0);
+            Value *RB64 = RetSumBO->getOperand(1);
+            Value *TD64 = RetFBO->getOperand(1);
+            Value *RAW = emitNarrowFromI64(RB, RA64, RTy, "ctx.raw");
+            Value *RBW = emitNarrowFromI64(RB, RB64, RTy, "ctx.rbw");
+            Value *TDW = emitNarrowFromI64(RB, TD64, RTy, "ctx.tdw");
+            Value *P1 = emitSharedScalarBarrier(
+                RB,
+                RB.CreateMul(
+                    RB.CreateAdd(RB.CreateAdd(RAW, TDW, "ctx.rat"), DeltaR,
+                                 "ctx.rad"),
+                    ConstantInt::get(RTy, RMul), "ctx.rp1"),
+                CanWidthBar(RW), "ctx.rp1b");
+            Value *RBOrd = OrderAfterCtx(RB, RBW, P1, "ctx.rb.ord");
+            Value *P2 = emitSharedScalarBarrier(
+                RB,
+                RB.CreateMul(RBOrd, ConstantInt::get(RTy, RMul), "ctx.rp2"),
+                CanWidthBar(RW), "ctx.rp2b");
+            Value *EncR = RB.CreateXor(RB.CreateAdd(P1, P2, "ctx.rsum"),
+                                       RCtxMixT, "ctx.renc");
+            RI->setOperand(0, EncR);
+            if (NarrowInst && NarrowInst->use_empty())
+              NarrowInst->eraseFromParent();
+            if (RetFBO->use_empty())
+              RetFBO->eraseFromParent();
+            if (RetSumBO->use_empty())
+              RetSumBO->eraseFromParent();
+            MarkRange(&BB, AnchorBefore, RI);
+            continue;
+          }
+
           Value *EncR = RB.CreateXor(
               RB.CreateMul(RB.CreateXor(RV, DeltaR, "ctx.rpert"),
                            ConstantInt::get(RTy, RMul), "ctx.rmul"),

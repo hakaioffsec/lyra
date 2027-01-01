@@ -493,6 +493,8 @@ bool unsafeFunction(const Function &F) {
       F.hasSection() || F.hasGC() || F.isVarArg() ||
       F.getAddressSpace() != 0 || F.hasPrefixData() || F.hasPrologueData() ||
       F.hasFnAttribute("lyra.runtime") ||
+      F.hasFnAttribute("lyra.vm.ctx_entangled") ||
+      F.hasFnAttribute("lyra.vm.entry_stub") ||
       F.hasFnAttribute("lyra.arg_encode") || F.hasFnAttribute("thunk"))
     return true;
   if (F.getCallingConv() != CallingConv::C &&
