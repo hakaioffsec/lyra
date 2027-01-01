@@ -61,14 +61,14 @@ constexpr unsigned kMaxMergedParams = 8;
 constexpr unsigned kMaxStubMergedParams = 12;
 constexpr unsigned kMinInstructions = 2;
 constexpr unsigned kMaxInstructions = 128;
-constexpr unsigned kMaxStubInstructions = 256;
+constexpr unsigned kMaxStubInstructions = 384;
 constexpr unsigned kMinGroupMembers = 2;
 constexpr unsigned kMaxGroupMembers = 4;
 constexpr unsigned kMaxStubGroupMembers = 8;
 constexpr unsigned kMaxGroups = 4;
 constexpr unsigned kMaxStubGroups = 6;
 constexpr unsigned kMaxClonedInstructions = 1024;
-constexpr unsigned kMaxStubClonedInstructions = 3072;
+constexpr unsigned kMaxStubClonedInstructions = 4096;
 
 // Type-slot classification for heterogeneous signature unioning (zero bitcasts,
 // zero ptrtoint/inttoptr).
@@ -267,7 +267,8 @@ bool unsafeBody(const Function &F, unsigned &InstCount) {
         if (CB->isInlineAsm()) {
           if (const auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand())) {
             PureLyraBarrier = IA->getAsmString().empty() &&
-                              IA->getConstraintString() == "=r,0" &&
+                              (IA->getConstraintString() == "=r,0" ||
+                               IA->getConstraintString() == "=r,0,r") &&
                               !IA->hasSideEffects();
           }
         }

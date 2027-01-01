@@ -68,7 +68,7 @@ pub(crate) struct VmConfig {
 const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
-const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 8192;
+const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 10240;
 const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 52000;
 const REASONS: [&str; 11] = [
     "unsafe_function",
@@ -16048,9 +16048,18 @@ entry:
                 "seed={seed} emitted legacy 33-word PF table"
             );
             assert!(text.contains(".lyra.vm.split") && !text.contains(".lyra.vm.splita"));
-            for w in [18usize, 20, 22, 24] {
-                if text.contains(&format!("[{w} x i32]")) {
-                    strides.insert(w);
+            // Target J: SoA split bytecode banks emit heterogeneous narrow
+            // bank row widths (`[3|4|5|6 x i32]`) across `.lyra.vm.bytecode`
+            // and `.lyra.vm.bc.b1..b3`, never a monolithic fixed AoS stride.
+            assert!(
+                text.contains(".lyra.vm.bc.b1") && text.contains(".lyra.vm.bc.b2"),
+                "seed={seed} missing split SoA bytecode banks"
+            );
+            if let Some(bc_line) = text.lines().find(|l| l.contains(".lyra.vm.bytecode =")) {
+                for w in 3usize..=6 {
+                    if bc_line.contains(&format!("x [{w} x i32]]")) {
+                        strides.insert(w);
+                    }
                 }
             }
             for n in 34usize..=40 {
@@ -20605,34 +20614,44 @@ lo:
                 add_line[pos..].trim().parse::<i32>().ok().map(|v| v as u32)
             })
             .expect("expected Field(1) keyed field stride in shared VM IR");
-        let bc_line = lines
+        let bc_lines: Vec<&str> = lines
             .iter()
-            .find(|l| l.contains(".lyra.vm.bytecode ="))
-            .expect("expected shared VM bytecode global");
-        let mut rows: Vec<Vec<u32>> = Vec::new();
-        for seg in bc_line.split(" x i32] [").skip(1) {
-            if let Some(end) = seg.find(']') {
-                let vals: Vec<u32> = seg[..end]
-                    .split(',')
-                    .filter_map(|tok| tok.trim().strip_prefix("i32 ")?.parse::<i32>().ok())
-                    .map(|v| v as u32)
-                    .collect();
-                if vals.len() >= 16 {
-                    rows.push(vals);
-                }
-            }
-        }
-        assert!(rows.len() >= 8, "expected shared VM bytecode rows");
+            .copied()
+            .filter(|l| {
+                l.contains(".lyra.vm.bytecode =")
+                    || (l.contains(".lyra.vm.bc.b") && l.contains(" = private "))
+            })
+            .collect();
+        assert!(
+            bc_lines.len() >= 3,
+            "expected split SoA VM bytecode bank globals, got {}",
+            bc_lines.len()
+        );
+        let mut total_rows = 0usize;
         let mut worst_freq = 0usize;
         let mut worst_top22_freq = 0usize;
-        for (phys, row) in rows.iter().enumerate() {
-            let kpc = (phys as u32).wrapping_mul(pc_stride);
-            let max_base = row.len().saturating_sub(16);
-            for base in 0..=max_base {
+        for bc_line in &bc_lines {
+            let mut rows: Vec<Vec<u32>> = Vec::new();
+            for seg in bc_line.split(" x i32] [").skip(1) {
+                if let Some(end) = seg.find(']') {
+                    let vals: Vec<u32> = seg[..end]
+                        .split(',')
+                        .filter_map(|tok| tok.trim().strip_prefix("i32 ")?.parse::<i32>().ok())
+                        .map(|v| v as u32)
+                        .collect();
+                    if vals.len() >= 3 {
+                        rows.push(vals);
+                    }
+                }
+            }
+            assert!(rows.len() >= 8, "expected shared VM bytecode bank rows");
+            total_rows += rows.len();
+            for (phys, row) in rows.iter().enumerate() {
+                let kpc = (phys as u32).wrapping_mul(pc_stride);
                 let mut counts = std::collections::HashMap::<u32, usize>::new();
                 let mut top22 = std::collections::HashMap::<u32, usize>::new();
-                for k in 1u32..16 {
-                    let v = row[base + k as usize] ^ kpc.wrapping_add(k.wrapping_mul(field_stride));
+                for (col, &w) in row.iter().enumerate() {
+                    let v = w ^ kpc.wrapping_add((col as u32).wrapping_mul(field_stride));
                     *counts.entry(v).or_insert(0) += 1;
                     *top22.entry(v & !0x3ffu32).or_insert(0) += 1;
                 }
@@ -20644,6 +20663,7 @@ lo:
                 }
             }
         }
+        assert!(total_rows >= 24, "expected split SoA bank rows");
         assert!(
             worst_freq <= 2 && worst_top22_freq <= 2,
             "VM bytecode words leaked BaseKey^MemberBcKey (full freq={worst_freq}, top22 freq={worst_top22_freq})"
@@ -22821,6 +22841,279 @@ entry:
             assert!(
                 !obj.as_slice().is_empty(),
                 "expected non-empty object buffer for {triple}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_j_cbc_stack_bytecode_soa_banks_and_zero_plaintext_masked_ioframe_execute_across_5_targets(
+    ) {
+        let ir = r#"
+define internal i64 @tj_leaf_mix(i64 noundef %a, i32 noundef %b) noinline "lyra.vm.force" {
+entry:
+  %bz = zext i32 %b to i64
+  %x0 = xor i64 %a, %bz
+  %x1 = mul i64 %x0, 6364136223846793005
+  %x2 = add i64 %x1, 1442695040888963407
+  %x3 = lshr i64 %x2, 17
+  %x4 = xor i64 %x2, %x3
+  ret i64 %x4
+}
+
+define internal i64 @tj_dense_policy(i64 noundef %x, i32 noundef %k) noinline "lyra.vm.force" {
+entry:
+  %sel = and i32 %k, 7
+  switch i32 %sel, label %d7 [
+    i32 0, label %d0
+    i32 1, label %d1
+    i32 2, label %d2
+    i32 3, label %d3
+    i32 4, label %d4
+    i32 5, label %d5
+    i32 6, label %d6
+  ]
+d0:
+  %r0 = call i64 @tj_leaf_mix(i64 %x, i32 %k)
+  %o0 = add i64 %r0, 11
+  br label %done
+d1:
+  %r1 = call i64 @tj_leaf_mix(i64 %x, i32 101)
+  %o1 = xor i64 %r1, 23
+  br label %done
+d2:
+  %o2 = sub i64 %x, 37
+  br label %done
+d3:
+  %o3 = mul i64 %x, 2862933555777941757
+  br label %done
+d4:
+  %o4 = add i64 %x, 53
+  br label %done
+d5:
+  %o5 = xor i64 %x, 71
+  br label %done
+d6:
+  %o6 = shl i64 %x, 3
+  br label %done
+d7:
+  %o7 = lshr i64 %x, 2
+  br label %done
+done:
+  %out = phi i64 [ %o0, %d0 ], [ %o1, %d1 ], [ %o2, %d2 ], [ %o3, %d3 ],
+                 [ %o4, %d4 ], [ %o5, %d5 ], [ %o6, %d6 ], [ %o7, %d7 ]
+  ret i64 %out
+}
+
+define i64 @tj_driver(i64 noundef %x, i32 noundef %k) "lyra.no_vm" {
+entry:
+  %a = call i64 @tj_leaf_mix(i64 %x, i32 %k)
+  %k2 = add i32 %k, 1
+  %b = call i64 @tj_dense_policy(i64 %a, i32 %k2)
+  %c = call i64 @tj_dense_policy(i64 %x, i32 %k)
+  %res = xor i64 %b, %c
+  ret i64 %res
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type DrvFn = unsafe extern "C" fn(u64, u32) -> u64;
+        let fp = unsafe { plain_ee.get_function::<DrvFn>("tj_driver") }.unwrap();
+
+        for &(seed, shared_engine, stack_bytecode) in &[
+            (0u64, false, false),
+            (42, false, true),
+            (0, true, true),
+            (1, true, true),
+            (42, true, true),
+        ] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let stats = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(stats.functions, 2, "seed={seed} shared={shared_engine}");
+            obf.verify().unwrap();
+
+            // Run arg_encode after virtualization to verify it cleanly skips
+            // ctx-entangled shared-engine entry stubs without re-introducing
+            // plaintext adapter decodes.
+            let _ = super::super::arg_encode::apply_with_options(&ctx, &mut obf, true).unwrap();
+            obf.verify().unwrap();
+
+            let mod_ir = obf.print_to_string().to_string();
+            // Pillar J2: Split SoA bytecode banks (`bc.b1`, `bc.b2`, and `bc.b3`
+            // on 4-bank non-SwitchDense functions).
+            assert!(
+                mod_ir.contains(".lyra.vm.bc.b1") && mod_ir.contains(".lyra.vm.bc.b2"),
+                "expected split SoA bytecode banks (seed={seed} shared={shared_engine} stack={stack_bytecode})"
+            );
+            if !shared_engine {
+                // `tj_leaf_mix` has no SwitchDense -> must emit 4 heterogeneous banks (`bc.b3`).
+                assert!(
+                    mod_ir.contains(".lyra.vm.bc.b3"),
+                    "expected 4-bank SoA split for non-SwitchDense VM (seed={seed})"
+                );
+            }
+            if stack_bytecode {
+                // Pillar J1: CBC/Feistel stack bytecode unpacker + encrypted
+                // volatile-wiped `[8 x i32]` `vm.sctx` + position-coupled keys.
+                assert!(
+                    mod_ir.contains("vm.cbc.pw")
+                        && mod_ir.contains("vm.cbc.nx")
+                        && mod_ir.contains("vm.ncbc.pw")
+                        && mod_ir.contains("%vm.sctx = alloca [8 x i32]")
+                        && mod_ir.contains("vm.sc.pm")
+                        && mod_ir.contains("call void @llvm.memset.inline.p0.i64(ptr %vm.sctx, i8 0, i64 32, i1 true)"),
+                    "expected CBC/Feistel stack unpacker + volatile-wiped vm.sctx (seed={seed} shared={shared_engine})"
+                );
+            }
+            if shared_engine {
+                // Pillar J3: Zero-plaintext additive IoFrame <-> CtxKey fusion
+                // inside shared-engine entry stubs (zero `ctx.dec`, zero `vs.ret64`).
+                let mut checked_stubs = 0usize;
+                for f in obf.get_functions() {
+                    if f.get_string_attribute(AttributeLoc::Function, "lyra.vm.entry_stub")
+                        .is_some()
+                        && f.get_string_attribute(AttributeLoc::Function, "lyra.vm.ctx_entangled")
+                            .is_some()
+                    {
+                        let fn_ir = f.print_to_string().to_string();
+                        checked_stubs += 1;
+                        assert!(
+                            fn_ir.contains("ctx.umb")
+                                && fn_ir.contains("ctx.aa")
+                                && fn_ir.contains("ctx.ab.ord")
+                                && fn_ir.contains("ctx.rp1b")
+                                && fn_ir.contains("ctx.rb.ord")
+                                && fn_ir.contains("ctx.rp2b"),
+                            "expected zero-plaintext additive CtxKey<->IoFrame fusion in stub:\n{fn_ir}"
+                        );
+                        assert!(
+                            !fn_ir.contains("%ctx.dec =")
+                                && !fn_ir.contains("%vs.ret64 =")
+                                && !fn_ir.contains("%vs.retf ="),
+                            "entangled shared-engine entry stub must NOT materialize plaintext args or return:\n{fn_ir}"
+                        );
+                    }
+                }
+                assert!(
+                    checked_stubs >= 1,
+                    "expected at least one ctx-entangled shared-engine entry stub (seed={seed})"
+                );
+            }
+
+            let obf_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let fo = unsafe { obf_ee.get_function::<DrvFn>("tj_driver") }.unwrap();
+            for k in 0u32..16 {
+                for &x in &[
+                    0u64,
+                    1,
+                    0x1122_3344_5566_7788,
+                    0xdead_beef_cafe_babe,
+                    u64::MAX,
+                ] {
+                    assert_eq!(
+                        unsafe { fo.call(x, k) },
+                        unsafe { fp.call(x, k) },
+                        "tj_driver mismatch seed={seed} shared={shared_engine} stack={stack_bytecode} x={x:#x} k={k}"
+                    );
+                }
+            }
+
+            // Verify opaque-symbols renames every split SoA bank global cleanly.
+            super::super::opaque_symbols::apply(&ctx, &mut obf).unwrap();
+            obf.verify().unwrap();
+            let renamed = obf.print_to_string().to_string();
+            assert!(
+                !renamed.contains(".lyra.vm.bc.b"),
+                "opaque-symbols must scrub all split SoA bank global names"
+            );
+        }
+
+        // Verify 5-target native object lowering (ELF x86-64/ARM64, Mach-O ARM64,
+        // COFF x86-64/ARM64) with CBC stack bytecode + SoA banks + masked IoFrame.
+        use inkwell::targets::{
+            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+        Target::initialize_all(&InitializationConfig::default());
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&ctx, ir);
+            m.set_triple(&TargetTriple::create(triple));
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: true,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 2, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&m, FileType::Object)
+                .unwrap_or_else(|e| panic!("Target J object emission failed for {triple}: {e}"));
+            assert!(
+                !obj.as_slice().is_empty(),
+                "expected non-empty Target J object buffer for {triple}"
             );
         }
     }
