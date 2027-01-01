@@ -21842,16 +21842,20 @@ join:
                     && ir_out.contains("vm.ci.sq")
                     && ir_out.contains("vm.ci.rot")
                     && ir_out.contains("[8 x i64]")
-                    && ir_out.contains("%vm.domctx = alloca [12 x i64]")
+                    && ir_out.contains("%vm.domctx = alloca [13 x i64]")
+                    && ir_out.contains("%vm.domhist = alloca [32 x i64]")
+                    && ir_out.contains("%vm.domep = alloca i32")
                     && ir_out.contains("vm.rm.nxnb")
                     && ir_out.contains("vm.wcd.sq2")
                     && ir_out.contains("vm.dd.sq2"),
-                "expected RodataChk-coupled CBC-chained domain cinit, value-coupled step avalanche, and degree-4 vm.domctx"
+                "expected RodataChk-coupled CBC-chained domain cinit, value-coupled step avalanche, and rolling-epoch vm.domctx/vm.domhist"
             );
             assert!(
-                ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domctx, i8 0, i64 96, i1 true)")
+                ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domctx, i8 0, i64 104, i1 true)")
+                    && ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domhist, i8 0, i64 256, i1 true)")
+                    && ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 4 %vm.domep, i8 0, i64 4, i1 true)")
                     && ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.dctx, i8 0, i64 48, i1 true)"),
-                "expected full volatile wipe of [12 x i64] vm.domctx (96B) and [12 x i32] vm.dctx (48B)"
+                "expected full volatile wipe of [13 x i64] vm.domctx (104B), [32 x i64] vm.domhist (256B), i32 vm.domep (4B), and [12 x i32] vm.dctx (48B)"
             );
 
             // Verify opaque_symbols neutralizes all cinit/cmeta/dom/VM runtime names.
@@ -22103,17 +22107,21 @@ done:
             obf.verify().unwrap();
             let ir_out = obf.print_to_string().to_string();
             assert!(
-                ir_out.contains("%vm.domctx = alloca [12 x i64]")
+                ir_out.contains("%vm.domctx = alloca [13 x i64]")
+                    && ir_out.contains("%vm.domhist = alloca [32 x i64]")
+                    && ir_out.contains("%vm.domep = alloca i32")
                     && (ir_out.contains("vm.rm.nxnb") || ir_out.contains("vm.ww.nxnb"))
                     && ir_out.contains("vm.dd.sq2")
                     && ir_out.contains("vm.dd.sm.ord")
                     && ir_out.contains("vm.a2b.kmk")
                     && (ir_out.contains("vm.de.sq2") || ir_out.contains("vm.dea.sq2")),
-                "missing degree-4 domain, zero-coexistence dom decode, K-blinded A2B, or value-coupled step (seed={seed} shared={shared_engine})"
+                "missing rolling-epoch domain, zero-coexistence dom decode, K-blinded A2B, or value-coupled step (seed={seed} shared={shared_engine})"
             );
             assert!(
-                ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domctx, i8 0, i64 96, i1 true)"),
-                "missing 96B volatile wipe of vm.domctx (seed={seed} shared={shared_engine})"
+                ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domctx, i8 0, i64 104, i1 true)")
+                    && ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domhist, i8 0, i64 256, i1 true)")
+                    && ir_out.contains("call void @llvm.memset.inline.p0.i64(ptr align 4 %vm.domep, i8 0, i64 4, i1 true)"),
+                "missing 104B/256B/4B volatile wipes of vm.domctx/vm.domhist/vm.domep (seed={seed} shared={shared_engine})"
             );
 
             let obf_ee = obf
@@ -23114,6 +23122,327 @@ entry:
             assert!(
                 !obj.as_slice().is_empty(),
                 "expected non-empty Target J object buffer for {triple}"
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_32epoch_domhist_and_polymorphic_4topology_feistel_inner_domain_execute_across_5_targets(
+    ) {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        // Four functions exercising multi-iteration loops, branches, 32/64-bit ARX,
+        // FP mixes, and shared-engine VCall/VRet so rolling 32-epoch vm.domhist
+        // ratchets across many writes, multiple live epochs coexist in registers,
+        // and all 4 per-function unbalanced 2-round Feistel topologies appear.
+        let ir = r#"
+define internal i32 @roll_helper(i32 noundef %a, i32 noundef %b) noinline {
+entry:
+  %x0 = xor i32 %a, %b
+  %m0 = mul i32 %x0, 2654435761
+  %s0 = lshr i32 %m0, 13
+  %x1 = xor i32 %m0, %s0
+  %p0 = add i32 %x1, 1013904223
+  %c = icmp ugt i32 %p0, %a
+  br i1 %c, label %hi, label %lo
+hi:
+  %h1 = mul i32 %p0, 2246822519
+  %h2 = xor i32 %h1, %b
+  ret i32 %h2
+lo:
+  %l1 = add i32 %p0, %a
+  %l2 = mul i32 %l1, 3266489917
+  ret i32 %l2
+}
+
+define i64 @roll_loop_entry(i64 noundef %seed, i32 noundef %rounds) {
+entry:
+  %n = and i32 %rounds, 15
+  %n1 = add i32 %n, 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i64 [ %seed, %entry ], [ %acc_next, %body ]
+  %state32 = phi i32 [ 305419896, %entry ], [ %st_next, %body ]
+  %done = icmp eq i32 %i, %n1
+  br i1 %done, label %exit, label %body
+body:
+  %lo = trunc i64 %acc to i32
+  %h = call i32 @roll_helper(i32 %lo, i32 %state32)
+  %h64 = zext i32 %h to i64
+  %sh = shl i64 %h64, 17
+  %x0 = xor i64 %acc, %sh
+  %m0 = mul i64 %x0, -7046029254386353131
+  %r0 = lshr i64 %m0, 29
+  %acc_next = add i64 %m0, %r0
+  %st_next = xor i32 %state32, %h
+  %inext = add i32 %i, 1
+  br label %loop
+exit:
+  %fin = zext i32 %state32 to i64
+  %out = xor i64 %acc, %fin
+  ret i64 %out
+}
+
+define i64 @roll_branch_a(i64 noundef %x, i64 noundef %y) {
+entry:
+  %k0 = xor i64 %x, 12345678901234567
+  %k1 = add i64 %y, 98765432109876543
+  %c = icmp eq i64 %k0, %k1
+  br i1 %c, label %eq, label %neq
+eq:
+  %e0 = mul i64 %x, 6364136223846793005
+  %e1 = add i64 %e0, 1442695040888963407
+  ret i64 %e1
+neq:
+  %n0 = xor i64 %k0, %k1
+  %n1 = mul i64 %n0, -4658895280553007687
+  %n2 = lshr i64 %n1, 27
+  %n3 = xor i64 %n1, %n2
+  ret i64 %n3
+}
+
+define i32 @roll_branch_b(i32 noundef %x, i32 noundef %y, i32 noundef %z) {
+entry:
+  %a0 = add i32 %x, %y
+  %a1 = xor i32 %a0, %z
+  %a2 = mul i32 %a1, 1664525
+  %a3 = add i32 %a2, 1013904223
+  %cond = icmp slt i32 %a3, %x
+  br i1 %cond, label %t, label %f
+t:
+  %t0 = xor i32 %a3, -559038737
+  %t1 = mul i32 %t0, 2246822519
+  ret i32 %t1
+f:
+  %f0 = add i32 %a3, 1985229328
+  %f1 = xor i32 %f0, %y
+  ret i32 %f1
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type LoopFn = unsafe extern "C" fn(u64, u32) -> u64;
+        type BranchAFn = unsafe extern "C" fn(u64, u64) -> u64;
+        type BranchBFn = unsafe extern "C" fn(u32, u32, u32) -> u32;
+        let ref_loop = unsafe { plain_ee.get_function::<LoopFn>("roll_loop_entry") }.unwrap();
+        let ref_a = unsafe { plain_ee.get_function::<BranchAFn>("roll_branch_a") }.unwrap();
+        let ref_b = unsafe { plain_ee.get_function::<BranchBFn>("roll_branch_b") }.unwrap();
+
+        let mut saw_r1_add = false;
+        let mut saw_r1_xor = false;
+        let mut saw_r2_add = false;
+        let mut saw_r2_xor = false;
+        let mut saw_swap = false;
+        let mut saw_noswap = false;
+
+        for shared_engine in [false, true] {
+            for seed in [0u64, 1, 42] {
+                let mut obf = parse(&ctx, ir);
+                util::set_native_test_target(&obf);
+                let stats = transform_with_config(
+                    &mut obf,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    VmConfig {
+                        superinstructions: true,
+                        handler_diversify: true,
+                        keyed_bytecode: true,
+                        handler_nonlinear: true,
+                        opaque_dispatch: true,
+                        threaded_dispatch: true,
+                        skip_loops: false,
+                        outline_loops: false,
+                        shared_engine,
+                        inline_callees: false,
+                        outline_islands: false,
+                        stack_bytecode: true,
+                        max_functions: 4,
+                    },
+                    &HashSet::new(),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(stats.functions, 4, "seed={seed} shared={shared_engine}");
+                obf.verify().unwrap();
+                let txt = obf.print_to_string().to_string();
+
+                // Verify rolling 32-epoch stack history, volatile wipes, and
+                // strict OuterDomCtx helper isolation.
+                assert!(
+                    txt.contains("%vm.domctx = alloca [13 x i64]")
+                        && txt.contains("%vm.odomctx = alloca [4 x i64]")
+                        && txt.contains("%vm.domhist = alloca [32 x i64]")
+                        && txt.contains("%vm.domep = alloca i32"),
+                    "missing rolling-epoch allocas (seed={seed} shared={shared_engine})"
+                );
+                assert!(
+                    txt.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domctx, i8 0, i64 104, i1 true)")
+                        && txt.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.odomctx, i8 0, i64 32, i1 true)")
+                        && txt.contains("call void @llvm.memset.inline.p0.i64(ptr align 16 %vm.domhist, i8 0, i64 256, i1 true)")
+                        && txt.contains("call void @llvm.memset.inline.p0.i64(ptr align 4 %vm.domep, i8 0, i64 4, i1 true)"),
+                    "missing volatile wipes for domctx/odomctx/domhist/domep (seed={seed} shared={shared_engine})"
+                );
+                assert!(
+                    txt.contains("vm.ep.step")
+                        && txt.contains("vm.ep.nx")
+                        && txt.contains("vm.ep.ok")
+                        && (txt.contains(".ebnt") && (txt.contains("vm.rds.ep") || txt.contains("vm.dd.ep"))),
+                    "missing branchless monotonic epoch ratchet or BNT epoch stamp/extract (seed={seed} shared={shared_engine})"
+                );
+                assert!(
+                    txt.contains(".f1.") && txt.contains(".f2."),
+                    "missing 2-round unbalanced Feistel inner algebra markers (seed={seed} shared={shared_engine})"
+                );
+                // Ensure shared read/write helpers never touch vm.domhist/vm.domep.
+                for f in obf.get_functions() {
+                    let name = f.get_name().to_str().unwrap_or("");
+                    if name.starts_with("__lyra_vm_read_") || name.starts_with("__lyra_vm_write_") {
+                        let ftxt = f.print_to_string().to_string();
+                        assert!(
+                            !ftxt.contains("vm.domhist") && !ftxt.contains("vm.ep."),
+                            "helper {name} must stay outer-only and never touch rolling epoch history"
+                        );
+                    }
+                }
+                if txt.contains(".l1a") {
+                    saw_r1_add = true;
+                }
+                if txt.contains(".l1x") {
+                    saw_r1_xor = true;
+                }
+                if txt.contains(".r1a") {
+                    saw_r2_add = true;
+                }
+                if txt.contains(".r1x") {
+                    saw_r2_xor = true;
+                }
+                if txt.contains(".rsh") {
+                    saw_swap = true;
+                }
+                if txt.contains(".lsh") {
+                    saw_noswap = true;
+                }
+
+                // Semantic parity across loop iterations (exercising >20 writes / rolling epochs),
+                // branches, and shared-engine VCall/VRet.
+                let ee = obf
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                let obf_loop = unsafe { ee.get_function::<LoopFn>("roll_loop_entry") }.unwrap();
+                let obf_a = unsafe { ee.get_function::<BranchAFn>("roll_branch_a") }.unwrap();
+                let obf_b = unsafe { ee.get_function::<BranchBFn>("roll_branch_b") }.unwrap();
+                for &(s, r) in &[
+                    (0u64, 0u32),
+                    (1, 5),
+                    (0x0123_4567_89ab_cdef, 12),
+                    (u64::MAX, 15),
+                ] {
+                    assert_eq!(
+                        unsafe { obf_loop.call(s, r) },
+                        unsafe { ref_loop.call(s, r) },
+                        "roll_loop_entry mismatch s={s:#x} r={r} seed={seed} shared={shared_engine}"
+                    );
+                }
+                for &(x, y) in &[
+                    (0u64, 0u64),
+                    (12345678901234567, 0u64.wrapping_sub(98765432109876543)),
+                    (0xdead_beef_cafe_babe, 0x1357_9bdf_2468_ace0),
+                    (u64::MAX, u64::MAX),
+                ] {
+                    assert_eq!(
+                        unsafe { obf_a.call(x, y) },
+                        unsafe { ref_a.call(x, y) },
+                        "roll_branch_a mismatch seed={seed} shared={shared_engine}"
+                    );
+                }
+                for &(x, y, z) in &[
+                    (0u32, 0u32, 0u32),
+                    (1, 2, 3),
+                    (0x8000_0000, 0x7fff_ffff, 42),
+                    (u32::MAX, 0x1234_5678, 0x9abc_def0),
+                ] {
+                    assert_eq!(
+                        unsafe { obf_b.call(x, y, z) },
+                        unsafe { ref_b.call(x, y, z) },
+                        "roll_branch_b mismatch seed={seed} shared={shared_engine}"
+                    );
+                }
+
+                // Verify opaque_symbols neutralizes all internal helper names cleanly.
+                let mut renamed = obf.clone();
+                super::super::opaque_symbols::apply(&ctx, &mut renamed).unwrap();
+                renamed.verify().unwrap();
+                let clean = renamed.print_to_string().to_string();
+                assert!(!clean.contains("__lyra_vm_cinit_"));
+                assert!(!clean.contains("__lyra_vm_read_"));
+                assert!(!clean.contains("__lyra_vm_write_"));
+            }
+        }
+        assert!(
+            saw_r1_add && saw_r1_xor && saw_r2_add && saw_r2_xor && saw_swap && saw_noswap,
+            "expected all 4 polymorphic Feistel round topologies across functions/seeds"
+        );
+
+        // Cross-target object emission across all 5 native CI triples.
+        util::init_llvm_test_targets();
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&ctx, ir);
+            m.set_triple(&TargetTriple::create(triple));
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: true,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 4, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&m, FileType::Object)
+                .unwrap_or_else(|e| {
+                    panic!("rolling-epoch VM object emission failed for {triple}: {e}")
+                });
+            assert!(
+                !obj.as_slice().is_empty(),
+                "expected non-empty rolling-epoch object buffer for {triple}"
             );
         }
     }
