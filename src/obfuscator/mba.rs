@@ -39,10 +39,11 @@
 // unchanged. Identities use modular arithmetic; source poison-producing flags
 // are not copied to intermediates that may wrap on otherwise defined inputs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use inkwell::attributes::{Attribute, AttributeLoc};
+use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
@@ -50,6 +51,7 @@ use inkwell::values::{
     AsValueRef, BasicValueEnum, FunctionValue, InstructionOpcode, InstructionValue, IntValue,
     Operand,
 };
+use inkwell::IntPredicate;
 use rand::RngExt;
 
 use crate::obfuscator::coverage::{self, Counts};
@@ -185,12 +187,41 @@ pub(super) fn compute_defined_ints<'ctx>(
     context: &'ctx Context,
     function: &FunctionValue<'ctx>,
 ) -> HashSet<IntValue<'ctx>> {
-    // Compute eligibility before mutating IR. The worklist follows SSA users,
-    // avoiding recursion and remaining independent of shuffled block order.
-    // Cyclic PHIs and unsupported producers stay unproven, not assumed safe.
-    let mut defined = HashSet::new();
+    compute_defined_ints_with_md(context.get_kind_id("noundef"), function)
+}
+
+pub(super) fn compute_defined_ints_for_fn<'ctx>(
+    function: &FunctionValue<'ctx>,
+) -> HashSet<IntValue<'ctx>> {
+    let noundef_metadata = unsafe {
+        let ctx =
+            llvm_sys::core::LLVMGetTypeContext(llvm_sys::core::LLVMTypeOf(function.as_value_ref()));
+        llvm_sys::core::LLVMGetMDKindIDInContext(ctx, c"noundef".as_ptr(), 7)
+    };
+    compute_defined_ints_with_md(noundef_metadata, function)
+}
+
+fn compute_defined_ints_with_md<'ctx>(
+    noundef_metadata: u32,
+    function: &FunctionValue<'ctx>,
+) -> HashSet<IntValue<'ctx>> {
+    // Compute eligibility before mutating IR via a sound greatest-fixed-point
+    // (GFP) pruning worklist over scalar integer instructions. A set S of
+    // values closed under poison-free dataflow (with non-undef/non-poison
+    // roots: `ConstantInt`, `noundef` params, `!noundef` loads, `noundef`
+    // calls) is provably defined at every dynamic step by strong induction on
+    // execution time — handling loop PHI cycles cleanly while strictly pruning
+    // any cycle fed by `undef`, `poison`, or unproven producers.
     let noundef_attr = Attribute::get_named_enum_kind_id("noundef");
-    let noundef_metadata = context.get_kind_id("noundef");
+    let opaque_synth_md = unsafe {
+        let ctx =
+            llvm_sys::core::LLVMGetTypeContext(llvm_sys::core::LLVMTypeOf(function.as_value_ref()));
+        llvm_sys::core::LLVMGetMDKindIDInContext(ctx, c"lyra.opaque_synthetic".as_ptr(), 21)
+    };
+    let umax = compute_umax_bounds(function);
+    let safe_loop_incs = collect_safe_bounded_loop_incs(function, &umax, opaque_synth_md);
+
+    let mut defined = HashSet::new();
     for (index, parameter) in function.get_param_iter().enumerate() {
         if let BasicValueEnum::IntValue(value) = parameter {
             if function
@@ -201,18 +232,42 @@ pub(super) fn compute_defined_ints<'ctx>(
             }
         }
     }
-    let mut worklist = Vec::new();
+
+    let mut all_int_insts = Vec::new();
     for block in function.get_basic_block_iter() {
         for inst in block.get_instructions() {
-            if result_is_defined(inst, &defined, noundef_attr, noundef_metadata) {
-                let value = unsafe { IntValue::new(inst.as_value_ref()) };
+            let raw = inst.as_value_ref();
+            let is_int = unsafe {
+                llvm_sys::core::LLVMGetTypeKind(llvm_sys::core::LLVMTypeOf(raw))
+                    == llvm_sys::LLVMTypeKind::LLVMIntegerTypeKind
+            };
+            if is_int {
+                let value = unsafe { IntValue::new(raw) };
                 defined.insert(value);
-                worklist.push(inst);
+                all_int_insts.push(inst);
             }
         }
     }
-    while let Some(inst) = worklist.pop() {
-        let mut next_use = inst.get_first_use();
+
+    let mut prune_worklist = Vec::new();
+    for inst in all_int_insts {
+        if !result_is_defined(
+            inst,
+            &defined,
+            noundef_attr,
+            noundef_metadata,
+            &umax,
+            &safe_loop_incs,
+        ) {
+            let value = unsafe { IntValue::new(inst.as_value_ref()) };
+            if defined.remove(&value) {
+                prune_worklist.push(inst);
+            }
+        }
+    }
+
+    while let Some(removed) = prune_worklist.pop() {
+        let mut next_use = removed.get_first_use();
         while let Some(usage) = next_use {
             next_use = usage.get_next_use();
             // AnyValueEnum classifies integer instructions as IntValue and
@@ -228,15 +283,521 @@ pub(super) fn compute_defined_ints<'ctx>(
             }
             let user = unsafe { InstructionValue::new(raw_user) };
             let value = unsafe { IntValue::new(raw_user) };
-            if !defined.contains(&value)
-                && result_is_defined(user, &defined, noundef_attr, noundef_metadata)
+            if defined.contains(&value)
+                && !result_is_defined(
+                    user,
+                    &defined,
+                    noundef_attr,
+                    noundef_metadata,
+                    &umax,
+                    &safe_loop_incs,
+                )
             {
-                defined.insert(value);
-                worklist.push(user);
+                defined.remove(&value);
+                prune_worklist.push(user);
             }
         }
     }
     defined
+}
+
+fn int_umax<'ctx>(val: IntValue<'ctx>, umax: &HashMap<IntValue<'ctx>, u128>) -> Option<u128> {
+    if let Some(c) = val.get_zero_extended_constant() {
+        return Some(u128::from(c));
+    }
+    umax.get(&val).copied()
+}
+
+fn width_umax(width: u32) -> Option<u128> {
+    if (1..=64).contains(&width) {
+        Some((1u128 << width) - 1)
+    } else {
+        None
+    }
+}
+
+fn compute_umax_bounds<'ctx>(function: &FunctionValue<'ctx>) -> HashMap<IntValue<'ctx>, u128> {
+    let mut umax: HashMap<IntValue<'ctx>, u128> = HashMap::new();
+    for _ in 0..8 {
+        let mut changed = false;
+        for block in function.get_basic_block_iter() {
+            for inst in block.get_instructions() {
+                let raw = inst.as_value_ref();
+                if unsafe { llvm_sys::core::LLVMGetTypeKind(llvm_sys::core::LLVMTypeOf(raw)) }
+                    != llvm_sys::LLVMTypeKind::LLVMIntegerTypeKind
+                {
+                    continue;
+                }
+                let val = unsafe { IntValue::new(raw) };
+                let width = val.get_type().get_bit_width();
+                let Some(tmax) = width_umax(width) else {
+                    continue;
+                };
+                let bound = match inst.get_opcode() {
+                    InstructionOpcode::And => match (inst.get_operand(0), inst.get_operand(1)) {
+                        (
+                            Some(Operand::Value(BasicValueEnum::IntValue(a))),
+                            Some(Operand::Value(BasicValueEnum::IntValue(b))),
+                        ) => match (int_umax(a, &umax), int_umax(b, &umax)) {
+                            (Some(ua), Some(ub)) => Some(ua.min(ub)),
+                            (Some(ua), None) => Some(ua),
+                            (None, Some(ub)) => Some(ub),
+                            (None, None) => None,
+                        },
+                        _ => None,
+                    },
+                    InstructionOpcode::LShr => {
+                        if unsafe { llvm_sys::core::LLVMGetExact(raw) } != 0 {
+                            None
+                        } else if let (
+                            Some(Operand::Value(BasicValueEnum::IntValue(lhs))),
+                            Some(Operand::Value(BasicValueEnum::IntValue(rhs))),
+                        ) = (inst.get_operand(0), inst.get_operand(1))
+                        {
+                            rhs.get_zero_extended_constant()
+                                .filter(|&k| k < u64::from(width))
+                                .map(|k| int_umax(lhs, &umax).unwrap_or(tmax) >> k)
+                        } else {
+                            None
+                        }
+                    }
+                    InstructionOpcode::ZExt => {
+                        if let Some(Operand::Value(BasicValueEnum::IntValue(src))) =
+                            inst.get_operand(0)
+                        {
+                            let src_w = src.get_type().get_bit_width();
+                            let src_max = int_umax(src, &umax).or_else(|| width_umax(src_w));
+                            let nneg = unsafe { llvm_sys::core::LLVMGetNNeg(raw) } != 0;
+                            if nneg {
+                                src_max.filter(|&m| src_w > 1 && m < (1u128 << (src_w - 1)))
+                            } else {
+                                src_max
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    InstructionOpcode::Add => {
+                        if let (
+                            Some(Operand::Value(BasicValueEnum::IntValue(a))),
+                            Some(Operand::Value(BasicValueEnum::IntValue(b))),
+                        ) = (inst.get_operand(0), inst.get_operand(1))
+                        {
+                            match (int_umax(a, &umax), int_umax(b, &umax)) {
+                                (Some(ua), Some(ub)) if ua + ub <= tmax => Some(ua + ub),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    InstructionOpcode::Select => {
+                        if let (
+                            Some(Operand::Value(BasicValueEnum::IntValue(t))),
+                            Some(Operand::Value(BasicValueEnum::IntValue(f))),
+                        ) = (inst.get_operand(1), inst.get_operand(2))
+                        {
+                            match (int_umax(t, &umax), int_umax(f, &umax)) {
+                                (Some(ut), Some(uf)) => Some(ut.max(uf)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    InstructionOpcode::Phi => {
+                        let mut max_in: Option<u128> = None;
+                        let mut all_ok = inst.get_num_operands() > 0;
+                        for op in inst.get_operands() {
+                            if let Some(Operand::Value(BasicValueEnum::IntValue(v))) = op {
+                                if let Some(uv) = int_umax(v, &umax) {
+                                    max_in = Some(max_in.map_or(uv, |m| m.max(uv)));
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if all_ok {
+                            max_in
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(b) = bound {
+                    let entry = umax.entry(val);
+                    match entry {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(b);
+                            changed = true;
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) if b < *e.get() => {
+                            *e.get_mut() = b;
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    umax
+}
+
+/// Identifies 0-based +1 loop counter increments `inc = add [nuw] [nsw] phi, 1`
+/// whose latch exit comparison guarantees `phi <= limit` where `limit` has a
+/// provable upper bound `umax(limit) + 1 <= iW::MAX`, so neither `nuw` nor
+/// `nsw` can ever overflow as long as `limit` is defined.
+fn collect_safe_bounded_loop_incs<'ctx>(
+    function: &FunctionValue<'ctx>,
+    umax: &HashMap<IntValue<'ctx>, u128>,
+    opaque_synth_md: u32,
+) -> HashMap<InstructionValue<'ctx>, IntValue<'ctx>> {
+    let mut safe = HashMap::new();
+    for header in function.get_basic_block_iter() {
+        for inst in header.get_instructions() {
+            if inst.get_opcode() != InstructionOpcode::Phi {
+                break;
+            }
+            let raw_phi = inst.as_value_ref();
+            if unsafe { llvm_sys::core::LLVMGetTypeKind(llvm_sys::core::LLVMTypeOf(raw_phi)) }
+                != llvm_sys::LLVMTypeKind::LLVMIntegerTypeKind
+            {
+                continue;
+            }
+            let phi_val = unsafe { IntValue::new(raw_phi) };
+            let width = phi_val.get_type().get_bit_width();
+            if !(2..=64).contains(&width) {
+                continue;
+            }
+            let signed_max = (1u128 << (width - 1)) - 1;
+            let n_in = unsafe { llvm_sys::core::LLVMCountIncoming(raw_phi) };
+            if n_in != 2 {
+                continue;
+            }
+            let mut init_zero_seen = false;
+            let mut back_inc: Option<(InstructionValue<'ctx>, BasicBlock<'ctx>)> = None;
+            for i in 0..n_in {
+                let v_ref = unsafe { llvm_sys::core::LLVMGetIncomingValue(raw_phi, i) };
+                let bb_ref = unsafe { llvm_sys::core::LLVMGetIncomingBlock(raw_phi, i) };
+                let bb = unsafe { BasicBlock::new(bb_ref) }.unwrap();
+                let iv = unsafe { IntValue::new(v_ref) };
+                if iv.get_zero_extended_constant() == Some(0) && bb != header {
+                    init_zero_seen = true;
+                } else if !unsafe { llvm_sys::core::LLVMIsAInstruction(v_ref) }.is_null() {
+                    let cand = unsafe { InstructionValue::new(v_ref) };
+                    if cand.get_opcode() == InstructionOpcode::Add {
+                        let is_phi_plus_1 = match (cand.get_operand(0), cand.get_operand(1)) {
+                            (
+                                Some(Operand::Value(BasicValueEnum::IntValue(a))),
+                                Some(Operand::Value(BasicValueEnum::IntValue(b))),
+                            ) => {
+                                (a == phi_val && b.get_zero_extended_constant() == Some(1))
+                                    || (b == phi_val && a.get_zero_extended_constant() == Some(1))
+                            }
+                            _ => false,
+                        };
+                        if is_phi_plus_1 {
+                            back_inc = Some((cand, bb));
+                        }
+                    }
+                }
+            }
+            let (true, Some((inc_inst, latch))) = (init_zero_seen, back_inc) else {
+                continue;
+            };
+            let inc_val = unsafe { IntValue::new(inc_inst.as_value_ref()) };
+            let Some(term) = latch.get_terminator() else {
+                continue;
+            };
+            let term_raw = term.as_value_ref();
+            if unsafe { llvm_sys::core::LLVMIsACondBrInst(term_raw) }.is_null() {
+                continue;
+            }
+            let s0_ref = unsafe { llvm_sys::core::LLVMGetSuccessor(term_raw, 0) };
+            let s1_ref = unsafe { llvm_sys::core::LLVMGetSuccessor(term_raw, 1) };
+            let header_ref = header.as_mut_ptr();
+            let true_continues = s0_ref == header_ref;
+            let false_continues = s1_ref == header_ref;
+            if true_continues == false_continues {
+                continue;
+            }
+            let mut cond_ref = unsafe { llvm_sys::core::LLVMGetCondition(term_raw) };
+            for _ in 0..4 {
+                if unsafe { llvm_sys::core::LLVMIsAInstruction(cond_ref) }.is_null() {
+                    break;
+                }
+                let ci = unsafe { InstructionValue::new(cond_ref) };
+                if matches!(
+                    ci.get_opcode(),
+                    InstructionOpcode::And | InstructionOpcode::Or
+                ) && ci.get_metadata(opaque_synth_md).is_some()
+                {
+                    if let Some(Operand::Value(BasicValueEnum::IntValue(op0))) = ci.get_operand(0) {
+                        cond_ref = op0.as_value_ref();
+                        continue;
+                    }
+                }
+                break;
+            }
+            if unsafe { llvm_sys::core::LLVMIsAICmpInst(cond_ref) }.is_null() {
+                continue;
+            }
+            let icmp = unsafe { InstructionValue::new(cond_ref) };
+            let Some(mut pred) = icmp.get_icmp_predicate() else {
+                continue;
+            };
+            let (
+                Some(Operand::Value(BasicValueEnum::IntValue(lhs))),
+                Some(Operand::Value(BasicValueEnum::IntValue(rhs))),
+            ) = (icmp.get_operand(0), icmp.get_operand(1))
+            else {
+                continue;
+            };
+            let (cmp_next, limit) = if lhs == phi_val {
+                (false, rhs)
+            } else if rhs == phi_val {
+                pred = swap_icmp_pred(pred);
+                (false, lhs)
+            } else if lhs == inc_val {
+                (true, rhs)
+            } else if rhs == inc_val {
+                pred = swap_icmp_pred(pred);
+                (true, lhs)
+            } else {
+                continue;
+            };
+            let valid_guard = if !cmp_next {
+                matches!(
+                    (pred, true_continues),
+                    (IntPredicate::EQ, false)
+                        | (IntPredicate::NE, true)
+                        | (IntPredicate::ULT, true)
+                        | (IntPredicate::UGE, false)
+                )
+            } else {
+                matches!(
+                    (pred, true_continues),
+                    (IntPredicate::ULT, true)
+                        | (IntPredicate::ULE, true)
+                        | (IntPredicate::UGE, false)
+                        | (IntPredicate::UGT, false)
+                ) || (matches!(
+                    (pred, true_continues),
+                    (IntPredicate::EQ, false) | (IntPredicate::NE, true)
+                ) && is_provably_nonzero_int(limit, umax, 0))
+            };
+            if !valid_guard {
+                continue;
+            }
+            if let Some(ub) = int_umax(limit, umax) {
+                if ub < signed_max {
+                    safe.insert(inc_inst, limit);
+                }
+            }
+        }
+    }
+    safe
+}
+
+fn is_provably_nonzero_int<'ctx>(
+    val: IntValue<'ctx>,
+    umax: &HashMap<IntValue<'ctx>, u128>,
+    depth: u32,
+) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    if let Some(c) = val.get_zero_extended_constant() {
+        return c != 0;
+    }
+    let raw = val.as_value_ref();
+    if unsafe { llvm_sys::core::LLVMIsAInstruction(raw) }.is_null() {
+        return false;
+    }
+    let inst = unsafe { InstructionValue::new(raw) };
+    let Some(tmax) = width_umax(val.get_type().get_bit_width()) else {
+        return false;
+    };
+    match inst.get_opcode() {
+        InstructionOpcode::Or => match (inst.get_operand(0), inst.get_operand(1)) {
+            (
+                Some(Operand::Value(BasicValueEnum::IntValue(a))),
+                Some(Operand::Value(BasicValueEnum::IntValue(b))),
+            ) => {
+                is_provably_nonzero_int(a, umax, depth + 1)
+                    || is_provably_nonzero_int(b, umax, depth + 1)
+            }
+            _ => false,
+        },
+        InstructionOpcode::Add => match (inst.get_operand(0), inst.get_operand(1)) {
+            (
+                Some(Operand::Value(BasicValueEnum::IntValue(a))),
+                Some(Operand::Value(BasicValueEnum::IntValue(b))),
+            ) => match (int_umax(a, umax), int_umax(b, umax)) {
+                (Some(ua), Some(ub)) if ua + ub <= tmax => {
+                    is_provably_nonzero_int(a, umax, depth + 1)
+                        || is_provably_nonzero_int(b, umax, depth + 1)
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        InstructionOpcode::ZExt => match inst.get_operand(0) {
+            Some(Operand::Value(BasicValueEnum::IntValue(src))) => {
+                is_provably_nonzero_int(src, umax, depth + 1)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn known_zero_low_bits<'ctx>(val: IntValue<'ctx>) -> u32 {
+    let width = val.get_type().get_bit_width();
+    if width == 0 || width > 64 {
+        return 0;
+    }
+    if let Some(c) = val.get_zero_extended_constant() {
+        return if c == 0 {
+            width
+        } else {
+            c.trailing_zeros().min(width)
+        };
+    }
+    let raw = val.as_value_ref();
+    if unsafe { llvm_sys::core::LLVMIsAInstruction(raw) }.is_null() {
+        return 0;
+    }
+    let inst = unsafe { InstructionValue::new(raw) };
+    match inst.get_opcode() {
+        InstructionOpcode::Shl => match inst.get_operand(1) {
+            Some(Operand::Value(BasicValueEnum::IntValue(amt))) => amt
+                .get_zero_extended_constant()
+                .filter(|&k| k < u64::from(width))
+                .map_or(0, |k| k as u32),
+            _ => 0,
+        },
+        InstructionOpcode::Mul | InstructionOpcode::And => {
+            match (inst.get_operand(0), inst.get_operand(1)) {
+                (
+                    Some(Operand::Value(BasicValueEnum::IntValue(a))),
+                    Some(Operand::Value(BasicValueEnum::IntValue(b))),
+                ) => {
+                    let tz_const = |v: IntValue<'ctx>| {
+                        v.get_zero_extended_constant().map_or(0, |c| {
+                            if c == 0 {
+                                width
+                            } else {
+                                c.trailing_zeros().min(width)
+                            }
+                        })
+                    };
+                    tz_const(a).max(tz_const(b))
+                }
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn swap_icmp_pred(pred: IntPredicate) -> IntPredicate {
+    match pred {
+        IntPredicate::EQ => IntPredicate::EQ,
+        IntPredicate::NE => IntPredicate::NE,
+        IntPredicate::UGT => IntPredicate::ULT,
+        IntPredicate::UGE => IntPredicate::ULE,
+        IntPredicate::ULT => IntPredicate::UGT,
+        IntPredicate::ULE => IntPredicate::UGE,
+        IntPredicate::SGT => IntPredicate::SLT,
+        IntPredicate::SGE => IntPredicate::SLE,
+        IntPredicate::SLT => IntPredicate::SGT,
+        IntPredicate::SLE => IntPredicate::SGE,
+    }
+}
+
+fn poison_free_intrinsic_call<'ctx>(
+    inst: InstructionValue<'ctx>,
+    defined: &HashSet<IntValue<'ctx>>,
+) -> bool {
+    let raw = inst.as_value_ref();
+    let called = unsafe { llvm_sys::core::LLVMGetCalledValue(raw) };
+    if called.is_null() || unsafe { llvm_sys::core::LLVMIsAFunction(called) }.is_null() {
+        return false;
+    }
+    if unsafe { llvm_sys::core::LLVMGetIntrinsicID(called) } == 0 {
+        return false;
+    }
+    let Some(callee) = (unsafe { FunctionValue::new(called) }) else {
+        return false;
+    };
+    let Ok(name) = callee.get_name().to_str() else {
+        return false;
+    };
+    let total_ops = inst.get_num_operands();
+    if total_ops < 2 {
+        return false;
+    }
+    let num_args = total_ops - 1;
+    let all_int_args_defined = |expected: u32| -> bool {
+        if num_args != expected {
+            return false;
+        }
+        (0..expected).all(|idx| {
+            matches!(
+                inst.get_operand(idx),
+                Some(Operand::Value(BasicValueEnum::IntValue(v))) if value_is_defined(v, defined)
+            )
+        })
+    };
+    if name.starts_with("llvm.fshl.") || name.starts_with("llvm.fshr.") {
+        return all_int_args_defined(3);
+    }
+    if name.starts_with("llvm.bswap.")
+        || name.starts_with("llvm.bitreverse.")
+        || name.starts_with("llvm.ctpop.")
+    {
+        return all_int_args_defined(1);
+    }
+    if name.starts_with("llvm.smin.")
+        || name.starts_with("llvm.smax.")
+        || name.starts_with("llvm.umin.")
+        || name.starts_with("llvm.umax.")
+        || name.starts_with("llvm.uadd.sat.")
+        || name.starts_with("llvm.usub.sat.")
+        || name.starts_with("llvm.sadd.sat.")
+        || name.starts_with("llvm.ssub.sat.")
+    {
+        return all_int_args_defined(2);
+    }
+    if name.starts_with("llvm.ctlz.")
+        || name.starts_with("llvm.cttz.")
+        || name.starts_with("llvm.abs.")
+    {
+        if num_args != 2 {
+            return false;
+        }
+        let arg0_ok = matches!(
+            inst.get_operand(0),
+            Some(Operand::Value(BasicValueEnum::IntValue(v))) if value_is_defined(v, defined)
+        );
+        let arg1_zero = matches!(
+            inst.get_operand(1),
+            Some(Operand::Value(BasicValueEnum::IntValue(flag)))
+                if flag.get_zero_extended_constant() == Some(0)
+        );
+        return arg0_ok && arg1_zero;
+    }
+    false
 }
 
 pub(super) fn collect_targets<'ctx>(
@@ -311,6 +872,8 @@ fn result_is_defined<'ctx>(
     defined: &HashSet<IntValue<'ctx>>,
     noundef_attr: u32,
     noundef_metadata: u32,
+    umax: &HashMap<IntValue<'ctx>, u128>,
+    safe_loop_incs: &HashMap<InstructionValue<'ctx>, IntValue<'ctx>>,
 ) -> bool {
     let raw = inst.as_value_ref();
     if unsafe { llvm_sys::core::LLVMGetTypeKind(llvm_sys::core::LLVMTypeOf(raw)) }
@@ -320,7 +883,20 @@ fn result_is_defined<'ctx>(
     }
     let cannot_introduce_poison = match inst.get_opcode() {
         InstructionOpcode::Load => return inst.get_metadata(noundef_metadata).is_some(),
-        InstructionOpcode::Call | InstructionOpcode::Invoke => {
+        InstructionOpcode::Call => {
+            if unsafe {
+                !llvm_sys::core::LLVMGetCallSiteEnumAttribute(
+                    raw,
+                    llvm_sys::LLVMAttributeReturnIndex,
+                    noundef_attr,
+                )
+                .is_null()
+            } {
+                return true;
+            }
+            return poison_free_intrinsic_call(inst, defined);
+        }
+        InstructionOpcode::Invoke => {
             return unsafe {
                 !llvm_sys::core::LLVMGetCallSiteEnumAttribute(
                     raw,
@@ -330,27 +906,94 @@ fn result_is_defined<'ctx>(
                 .is_null()
             };
         }
-        InstructionOpcode::Add
-        | InstructionOpcode::Sub
-        | InstructionOpcode::Mul
-        | InstructionOpcode::Trunc => unsafe {
+        InstructionOpcode::Add => {
+            let nsw = unsafe { llvm_sys::core::LLVMGetNSW(raw) } != 0;
+            let nuw = unsafe { llvm_sys::core::LLVMGetNUW(raw) } != 0;
+            if !nsw && !nuw {
+                true
+            } else if let Some(&limit) = safe_loop_incs.get(&inst) {
+                value_is_defined(limit, defined)
+            } else if let (
+                Some(Operand::Value(BasicValueEnum::IntValue(a))),
+                Some(Operand::Value(BasicValueEnum::IntValue(b))),
+            ) = (inst.get_operand(0), inst.get_operand(1))
+            {
+                let width = a.get_type().get_bit_width();
+                match (int_umax(a, umax), int_umax(b, umax), width_umax(width)) {
+                    (Some(ua), Some(ub), Some(tmax)) => {
+                        let sum_ok_u = !nuw || ua + ub <= tmax;
+                        let sum_ok_s = !nsw || (width > 1 && ua + ub <= ((1u128 << (width - 1)) - 1));
+                        sum_ok_u && sum_ok_s
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        InstructionOpcode::Sub | InstructionOpcode::Mul | InstructionOpcode::Trunc => unsafe {
             llvm_sys::core::LLVMGetNSW(raw) == 0 && llvm_sys::core::LLVMGetNUW(raw) == 0
         },
-        InstructionOpcode::Or => unsafe { llvm_sys::core::LLVMGetIsDisjoint(raw) == 0 },
-        InstructionOpcode::ZExt => unsafe { llvm_sys::core::LLVMGetNNeg(raw) == 0 },
+        InstructionOpcode::Or => {
+            if unsafe { llvm_sys::core::LLVMGetIsDisjoint(raw) } == 0 {
+                true
+            } else if let (
+                Some(Operand::Value(BasicValueEnum::IntValue(a))),
+                Some(Operand::Value(BasicValueEnum::IntValue(b))),
+            ) = (inst.get_operand(0), inst.get_operand(1))
+            {
+                let disjoint_pair = |hi: IntValue<'ctx>, lo: IntValue<'ctx>| -> bool {
+                    let tz = known_zero_low_bits(hi);
+                    tz > 0
+                        && int_umax(lo, umax).is_some_and(|ub| {
+                            if tz >= 64 {
+                                ub == 0
+                            } else {
+                                ub < (1u128 << tz)
+                            }
+                        })
+                };
+                disjoint_pair(a, b) || disjoint_pair(b, a)
+            } else {
+                false
+            }
+        }
+        InstructionOpcode::ZExt => {
+            if unsafe { llvm_sys::core::LLVMGetNNeg(raw) } == 0 {
+                true
+            } else if let Some(Operand::Value(BasicValueEnum::IntValue(src))) = inst.get_operand(0)
+            {
+                let src_w = src.get_type().get_bit_width();
+                src_w > 1
+                    && int_umax(src, umax).is_some_and(|m| m < (1u128 << (src_w - 1)))
+            } else {
+                false
+            }
+        }
         InstructionOpcode::ICmp => unsafe { llvm_sys::core::LLVMGetICmpSameSign(raw) == 0 },
         InstructionOpcode::Shl => {
-            // MBA only introduces shifts by one. Other shift bounds are not
-            // inferred here; in particular shifting an i1 by one is poison.
             let Some(Operand::Value(BasicValueEnum::IntValue(amount))) = inst.get_operand(1)
             else {
                 return false;
             };
-            amount.get_type().get_bit_width() > 1
-                && amount == amount.get_type().const_int(1, false)
+            let width = amount.get_type().get_bit_width();
+            amount
+                .get_zero_extended_constant()
+                .is_some_and(|k| k < u64::from(width))
                 && unsafe {
                     llvm_sys::core::LLVMGetNSW(raw) == 0 && llvm_sys::core::LLVMGetNUW(raw) == 0
                 }
+        }
+        InstructionOpcode::LShr | InstructionOpcode::AShr => {
+            let Some(Operand::Value(BasicValueEnum::IntValue(amount))) = inst.get_operand(1)
+            else {
+                return false;
+            };
+            let width = amount.get_type().get_bit_width();
+            amount
+                .get_zero_extended_constant()
+                .is_some_and(|k| k < u64::from(width))
+                && unsafe { llvm_sys::core::LLVMGetExact(raw) == 0 }
         }
         InstructionOpcode::And
         | InstructionOpcode::Xor
@@ -679,6 +1322,28 @@ mod tests {
             exit:
                 ret i64 %next
             }
+            define i64 @undef_cycle(i64 noundef %limit) {
+            entry:
+                br label %loop
+            loop:
+                %value = phi i64 [ undef, %entry ], [ %next, %loop ]
+                %next = add i64 %value, 1
+                %condition = icmp ult i64 %next, %limit
+                br i1 %condition, label %loop, label %exit
+            exit:
+                ret i64 %next
+            }
+            define i64 @unproven_arg_cycle(i64 %start, i64 noundef %limit) {
+            entry:
+                br label %loop
+            loop:
+                %value = phi i64 [ %start, %entry ], [ %next, %loop ]
+                %next = add i64 %value, 1
+                %condition = icmp ult i64 %next, %limit
+                br i1 %condition, label %loop, label %exit
+            exit:
+                ret i64 %next
+            }
             define i64 @unknown_constants(i64 noundef %x) {
                 %undefined = xor i64 undef, %x
                 %poisoned = or i64 poison, 42
@@ -699,10 +1364,12 @@ mod tests {
         let context = Context::create();
         let module = parse_module(&context, ir);
         module.verify().unwrap();
-        let cases: [(&str, &[&str]); 5] = [
+        let cases: [(&str, &[&str]); 7] = [
             ("unknown_load", &[]),
             ("flags", &["flagged"]),
-            ("cycle", &[]),
+            ("cycle", &["next"]),
+            ("undef_cycle", &[]),
+            ("unproven_arg_cycle", &[]),
             ("unknown_constants", &[]),
             ("known_load", &["result"]),
         ];
@@ -912,5 +1579,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn arx_rotations_shifts_and_bounded_loop_phis_are_proven_defined() {
+        let ir = r#"
+            declare i64 @llvm.fshl.i64(i64, i64, i64)
+            declare i64 @llvm.fshr.i64(i64, i64, i64)
+            declare i64 @llvm.bswap.i64(i64)
+            declare i64 @llvm.ctlz.i64(i64, i1 immarg)
+
+            define i64 @arx_defined(i64 noundef %x, i64 noundef %y) {
+            entry:
+                %a = xor i64 %x, -7046029254386353131
+                %r1 = call i64 @llvm.fshl.i64(i64 %a, i64 %a, i64 13)
+                %b = add i64 %r1, %y
+                %s1 = lshr i64 %b, 29
+                %s2 = shl i64 %a, 7
+                %bs = call i64 @llvm.bswap.i64(i64 %s2)
+                %cz = call i64 @llvm.ctlz.i64(i64 %bs, i1 false)
+                %mix = xor i64 %s1, %cz
+                %out = add i64 %mix, 5871781006564002453
+                ret i64 %out
+            }
+
+            define i64 @bounded_crc_loop(i64 noundef %seed, i64 noundef %steps) {
+            entry:
+                %m = and i64 %steps, 7
+                %lim = add nuw nsw i64 %m, 1
+                %s0 = xor i64 %seed, -2960836687051489901
+                %l0 = lshr i64 %seed, 17
+                %lane0 = or i64 %l0, 1
+                br label %loop
+            loop:
+                %acc = phi i64 [ %s0, %entry ], [ %acc_n, %loop ]
+                %i = phi i64 [ 0, %entry ], [ %i_n, %loop ]
+                %lane = phi i64 [ %lane0, %entry ], [ %lane_n, %loop ]
+                %mul = mul i64 %i, -7046029254386353131
+                %k = xor i64 %mul, %lane
+                %rot = call i64 @llvm.fshl.i64(i64 %k, i64 %k, i64 11)
+                %acc_n = add i64 %rot, 6364136223846793005
+                %lane_n = xor i64 %acc_n, 1442695040888963407
+                %i_n = add nuw nsw i64 %i, 1
+                %done = icmp eq i64 %i, %lim
+                br i1 %done, label %exit, label %loop
+            exit:
+                %res = xor i64 %acc_n, %lane_n
+                ret i64 %res
+            }
+
+            define i64 @poison_shifts_and_flags_excluded(i64 noundef %x) {
+            entry:
+                %ex = lshr exact i64 %x, 3
+                %bad1 = xor i64 %ex, 111
+                %oob = shl i64 %x, 64
+                %bad2 = xor i64 %oob, 222
+                %czp = call i64 @llvm.ctlz.i64(i64 %x, i1 true)
+                %bad3 = add i64 %czp, 333
+                %r0 = add i64 %bad1, %bad2
+                %r1 = add i64 %r0, %bad3
+                ret i64 %r1
+            }
+        "#;
+        let ctx = Context::create();
+        let m = parse_module(&ctx, ir);
+        m.verify().unwrap();
+
+        let arx_names: Vec<_> =
+            collect_targets(&ctx, &m.get_function("arx_defined").unwrap(), None)
+                .into_iter()
+                .map(|i| i.get_name().unwrap().to_str().unwrap().to_string())
+                .collect();
+        assert_eq!(arx_names, ["a", "b", "mix", "out"]);
+
+        let loop_names: Vec<_> =
+            collect_targets(&ctx, &m.get_function("bounded_crc_loop").unwrap(), None)
+                .into_iter()
+                .map(|i| i.get_name().unwrap().to_str().unwrap().to_string())
+                .collect();
+        for expected in [
+            "m", "lim", "s0", "lane0", "k", "acc_n", "lane_n", "i_n", "res",
+        ] {
+            assert!(
+                loop_names.iter().any(|n| n == expected),
+                "expected `{expected}` in bounded_crc_loop MBA targets: {loop_names:?}"
+            );
+        }
+
+        let bad_names: Vec<_> = collect_targets(
+            &ctx,
+            &m.get_function("poison_shifts_and_flags_excluded").unwrap(),
+            None,
+        )
+        .into_iter()
+        .map(|i| i.get_name().unwrap().to_str().unwrap().to_string())
+        .collect();
+        assert!(
+            bad_names.is_empty(),
+            "exact/oob shifts and poison ctlz must stay excluded: {bad_names:?}"
+        );
     }
 }

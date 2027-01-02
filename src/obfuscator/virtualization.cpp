@@ -11465,14 +11465,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       PathBCol = Slots[RecordWords + 1u].second;
     } else {
       NumBanks = 3u;
-      static constexpr uint32_t kDenseProfiles[4][3] = {
+      static constexpr uint32_t kDenseProfiles[6][3] = {
           {5u, 4u, 13u},
           {4u, 5u, 14u},
           {6u, 3u, 18u},
           {3u, 6u, 19u},
+          {5u, 4u, 21u},
+          {4u, 5u, 22u},
       };
+      uint64_t DenseProfSeed = GeoSeed ^ UINT64_C(0x534f4144454e5345);
       const uint32_t DProfIdx =
-          static_cast<uint32_t>(nextRandom(GeoSeed) & 3u);
+          static_cast<uint32_t>(nextRandom(DenseProfSeed) % 6u);
       BankWidth = {kDenseProfiles[DProfIdx][0], kDenseProfiles[DProfIdx][1],
                    kDenseProfiles[DProfIdx][2], 0u};
       const uint32_t B2Slack = BankWidth[2] - (RecordWords - 4u);

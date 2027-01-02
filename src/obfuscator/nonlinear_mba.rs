@@ -47,11 +47,12 @@ const MAX_WIDTH: u32 = 64;
 pub(crate) const COEFF_MARKER: &str = "lyra.mba_coeff";
 
 const MAX_REWRITES: usize = 8;
+const MAX_HI_CONST_REWRITES: usize = 12;
 const MAX_ICMP_REWRITES: usize = 4;
 const MAX_ORDERED_ICMP_REWRITES: usize = 4;
 const MAX_IMPLICIT_FLOW_FNS: usize = 8;
-const FUNCTION_GROWTH: usize = 400;
-const MODULE_GROWTH: usize = 3200;
+const FUNCTION_GROWTH: usize = 580;
+const MODULE_GROWTH: usize = 4800;
 // Worst case per site:
 // - up to 7 mixed-width barriered cast-masking ops OR 5 2-share ops
 // - up to 12 cached Boolean instructions
@@ -264,6 +265,7 @@ fn transform<'ctx>(
         user_hi_const_hot.shuffle(rng);
         pass_hi_const.shuffle(rng);
         other.shuffle(rng);
+        let cold_hi_const_count = user_hi_const_cold.len();
         user_hi_const_cold.extend(user_hi_const_hot);
         user_hi_const_cold.extend(pass_hi_const);
         user_hi_const_cold.extend(other);
@@ -273,9 +275,14 @@ fn transform<'ctx>(
         let mut dyn_mask_cache: Option<Option<IntValue<'ctx>>> = None;
         let mut function_growth = 0;
         let mut rewritten = 0;
-        for inst in targets {
+        for (idx, inst) in targets.into_iter().enumerate() {
+            let max_rewrites = if idx < cold_hi_const_count {
+                MAX_HI_CONST_REWRITES
+            } else {
+                MAX_REWRITES
+            };
             let reason =
-                if rewritten == MAX_REWRITES || function_growth + RESERVATION > FUNCTION_GROWTH {
+                if rewritten >= max_rewrites || function_growth + RESERVATION > FUNCTION_GROWTH {
                     Some("function_budget")
                 } else if stats.instructions_added + stats.icmp_instructions_added + RESERVATION
                     > MODULE_GROWTH
@@ -1494,18 +1501,31 @@ fn emit_entry_dynamic_mask<'ctx>(
 
 /// Compact 1-free-mask linear MBA for `Add` / `Xor` (bit-0 == 0 masks only, so
 /// `~(x|y)` is never emitted and total 2-share masked site growth stays <= 38).
+/// For `Xor`, excludes mask 6 (`x ^ y`) and unit coefficient `c == 1` across
+/// both `Add` and `Xor` so LLVM InstCombine cannot fold `t0 ^ t1`,
+/// `(t0 | t1) - (t0 & t1)`, `(t0 | t1) + (t0 & t1)`, or
+/// `(t0 ^ t1) + 2*(t0 & t1)` back to plaintext `x op C`.
 fn synthesize_linear_compact(opcode: InstructionOpcode, rng: &mut impl RngExt) -> [i64; 16] {
     let base: [i64; 4] = match opcode {
         InstructionOpcode::Add => [0, 1, 1, 2],
         InstructionOpcode::Xor => [0, 1, 1, 0],
         _ => unreachable!("compact linear MBA only targets Add/Xor"),
     };
-    const COMPACT_FREE: [u8; 4] = [6, 10, 12, 14];
-    for _ in 0..16 {
+    const COMPACT_FREE_ADD: [u8; 4] = [6, 10, 12, 14];
+    const COMPACT_FREE_XOR: [u8; 3] = [10, 12, 14];
+    let free_masks: &[u8] = if opcode == InstructionOpcode::Xor {
+        &COMPACT_FREE_XOR
+    } else {
+        &COMPACT_FREE_ADD
+    };
+    for _ in 0..32 {
         let mut residual = base;
         let mut coefficients = [0i64; 16];
-        let mask = COMPACT_FREE[rng.random_range(0..COMPACT_FREE.len())];
+        let mask = free_masks[rng.random_range(0..free_masks.len())];
         let c = COEFFICIENTS[rng.random_range(0..COEFFICIENTS.len())];
+        if c == 1 {
+            continue;
+        }
         coefficients[mask as usize] = c;
         for (row, value) in residual.iter_mut().enumerate() {
             *value -= c * i64::from((mask >> row) & 1);
@@ -1514,7 +1534,7 @@ fn synthesize_linear_compact(opcode: InstructionOpcode, rng: &mut impl RngExt) -
             coefficients[1 << row] = coefficient;
         }
         let nonzero = coefficients.iter().filter(|&&v| v != 0).count();
-        if (2..=4).contains(&nonzero) {
+        if (3..=4).contains(&nonzero) {
             return coefficients;
         }
     }

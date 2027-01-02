@@ -27,7 +27,8 @@ use anyhow::{Context as _, Result};
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::values::{
-    AsValueRef, FunctionValue, InstructionOpcode, InstructionValue, PointerValue,
+    AsValueRef, BasicValue, FunctionValue, InstructionOpcode, InstructionValue, IntValue,
+    PointerValue,
 };
 use inkwell::AddressSpace;
 use llvm_sys::core::{
@@ -44,17 +45,37 @@ use super::integer_decoder::{self, Decoder, Exclusions, TFunctionU32};
 use super::seed;
 use super::util::{should_skip_function_allowing_eh_and_vm, windows_eh_entry_blocks};
 
+const MAX_PER_SITE_SLOTS: usize = 256;
+
 struct Site<'ctx> {
     caller: FunctionValue<'ctx>,
     call: InstructionValue<'ctx>,
-    target: usize,
+    slot_id: usize,
 }
 
-struct Target<'ctx> {
+struct TargetSlot<'ctx> {
     function: FunctionValue<'ctx>,
     key: u64,
+    key_table_plain: u64,
+    key_site_delta: u64,
     slot_index: u32,
+    key_slot_index: u32,
     slot: Option<PointerValue<'ctx>>,
+}
+
+#[inline]
+fn ic_key_mask(
+    slot_index: u32,
+    key_slot_index: u32,
+    k_mul: u64,
+    k_xor: u64,
+    k_sh: u32,
+    mask_w: u64,
+) -> u64 {
+    let idx_mix = (u64::from(slot_index) ^ (u64::from(key_slot_index).wrapping_shl(13))) & mask_w;
+    let comb = (idx_mix.wrapping_mul(k_mul) ^ k_xor) & mask_w;
+    let sq = comb.wrapping_mul(comb) & mask_w;
+    (comb ^ (sq >> k_sh)) & mask_w
 }
 
 pub fn apply<'ctx>(context: &'ctx Context, module: &mut Module<'ctx>) -> Result<()> {
@@ -98,9 +119,11 @@ fn transform<'ctx>(
     let layout = module.get_data_layout();
     let width = pointer_width(layout.as_str().to_str().unwrap_or(""));
     let target_hints = ["callees", "prof", "callee_type"].map(|name| context.get_kind_id(name));
-    let mut sites = Vec::new();
-    let mut targets = Vec::new();
-    let mut target_ids = HashMap::new();
+    let mut raw_sites: Vec<(
+        FunctionValue<'ctx>,
+        InstructionValue<'ctx>,
+        FunctionValue<'ctx>,
+    )> = Vec::new();
 
     for function in module.get_functions() {
         let excluded = should_skip_function_allowing_eh_and_vm(&function);
@@ -139,24 +162,7 @@ fn transform<'ctx>(
                         }
                     }
                     Ok(callee_fn) => {
-                        let target =
-                            *target_ids
-                                .entry(callee_fn.as_value_ref())
-                                .or_insert_with(|| {
-                                    let index = targets.len();
-                                    targets.push(Target {
-                                        function: callee_fn,
-                                        key: 0,
-                                        slot_index: 0,
-                                        slot: None,
-                                    });
-                                    index
-                                });
-                        sites.push(Site {
-                            caller: function,
-                            call,
-                            target,
-                        });
+                        raw_sites.push((function, call, callee_fn));
                         if let Some(counts) = counts.as_deref_mut() {
                             counts.eligible += 1;
                         }
@@ -166,32 +172,98 @@ fn transform<'ctx>(
         }
     }
 
-    let transformed = sites.len();
-    if !sites.is_empty() {
+    let transformed = raw_sites.len();
+    if !raw_sites.is_empty() {
         let width = width.map_err(|reason| anyhow::anyhow!(reason))?;
+        let mask_w = if width == 32 {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
         let int_type = if width == 32 {
             context.i32_type()
         } else {
             context.i64_type()
         };
         let pointer_type = context.ptr_type(AddressSpace::default());
+        let target_barrier_ok = integer_decoder::supported_target(module);
+        let exclusions = Exclusions::new();
+        let any_barrier = target_barrier_ok
+            && raw_sites
+                .iter()
+                .any(|(caller, _, _)| exclusions.reason_allowing_eh_and_vm(*caller).is_none());
+
+        // Assign per-callsite independent slots (up to MAX_PER_SITE_SLOTS) when
+        // barriered dispatch is active so distinct call sites to the same callee
+        // read different table indices with independent biases; share per unique
+        // callee beyond the cap or on fallback targets.
+        let per_site = any_barrier && raw_sites.len() <= MAX_PER_SITE_SLOTS;
+        let mut slots: Vec<TargetSlot<'ctx>> = Vec::new();
+        let mut target_ids = HashMap::new();
+        let mut sites = Vec::with_capacity(raw_sites.len());
+        for (caller, call, callee_fn) in raw_sites {
+            let slot_id = if per_site {
+                let id = slots.len();
+                slots.push(TargetSlot {
+                    function: callee_fn,
+                    key: 0,
+                    key_table_plain: 0,
+                    key_site_delta: 0,
+                    slot_index: 0,
+                    key_slot_index: 0,
+                    slot: None,
+                });
+                id
+            } else {
+                *target_ids
+                    .entry(callee_fn.as_value_ref())
+                    .or_insert_with(|| {
+                        let id = slots.len();
+                        slots.push(TargetSlot {
+                            function: callee_fn,
+                            key: 0,
+                            key_table_plain: 0,
+                            key_site_delta: 0,
+                            slot_index: 0,
+                            key_slot_index: 0,
+                            slot: None,
+                        });
+                        id
+                    })
+            };
+            sites.push(Site {
+                caller,
+                call,
+                slot_id,
+            });
+        }
+
+        let decoy_count = if any_barrier {
+            rng.random_range(2usize..=6)
+        } else {
+            0usize
+        };
+        let total_slots = slots.len() + decoy_count;
         let size =
-            u32::try_from(targets.len()).context("indirect-call table exceeds LLVM array size")?;
+            u32::try_from(total_slots).context("indirect-call table exceeds LLVM array size")?;
         let table_type = int_type.array_type(size);
         // HashMap iteration never influences RNG draws or output ordering.
-        let mut order: Vec<_> = (0..targets.len()).collect();
+        let mut order: Vec<usize> = (0..total_slots).collect();
         order.shuffle(rng);
         let initializer: Vec<_> = order
             .iter()
-            .map(|&id| {
-                let target = &mut targets[id];
-                target.key = rng.random_range(1..=0x7fff_ffffu32) as u64;
-                target
-                    .function
-                    .as_global_value()
-                    .as_pointer_value()
-                    .const_to_int(int_type)
-                    .const_add(int_type.const_int(target.key, false))
+            .map(|&entry_id| {
+                if let Some(slot) = slots.get_mut(entry_id) {
+                    slot.key = u64::from(rng.random_range(1..=0x7fff_ffffu32));
+                    slot.function
+                        .as_global_value()
+                        .as_pointer_value()
+                        .const_to_int(int_type)
+                        .const_add(int_type.const_int(slot.key, false))
+                } else {
+                    // Non-relocated random decoy entry never indexed by any real site.
+                    int_type.const_int((rng.random::<u64>() | 1) & mask_w, false)
+                }
             })
             .collect();
         let table = module.add_global(table_type, Some(AddressSpace::default()), "lyra_ic_table");
@@ -199,44 +271,131 @@ fn transform<'ctx>(
         table.set_constant(false);
         table.set_initializer(&int_type.const_array(&initializer));
         let zero = int_type.const_zero();
-        for (index, &id) in order.iter().enumerate() {
-            targets[id].slot_index = index as u32;
-            // Constant GEP construction allocates only once per target for the fallback path.
-            targets[id].slot = Some(unsafe {
-                table.as_pointer_value().const_in_bounds_gep(
-                    table_type,
-                    &[zero, int_type.const_int(index as u64, false)],
-                )
-            });
+        for (phys_index, &entry_id) in order.iter().enumerate() {
+            if let Some(slot) = slots.get_mut(entry_id) {
+                slot.slot_index = phys_index as u32;
+                // Constant GEP construction allocates only once per slot for the fallback path.
+                slot.slot = Some(unsafe {
+                    table.as_pointer_value().const_in_bounds_gep(
+                        table_type,
+                        &[zero, int_type.const_int(phys_index as u64, false)],
+                    )
+                });
+            }
         }
-        let target_barrier_ok = integer_decoder::supported_target(module);
-        let exclusions = Exclusions::new();
-        let mut decoder = target_barrier_ok.then(|| {
-            Decoder::new(
-                context,
-                context.get_kind_id("lyra.ic.index"),
-                c"ic_opaque",
-                "ic_dec",
-            )
+
+        // Companion encrypted key table (`lyra_ic_keys`): splits each relocation
+        // bias `key` into `key_site_delta + key_table_plain` where `key_table_plain`
+        // is stored nonlinearly encrypted under an independent shuffled index so
+        // static `.rela.dyn` addends plus a single call-site immediate never yield
+        // any target address.
+        let (key_table, k_mul, k_xor, k_sh, key_mode_add) = if any_barrier {
+            let mut key_order: Vec<usize> = (0..total_slots).collect();
+            key_order.shuffle(rng);
+            for (phys_k, &entry_id) in key_order.iter().enumerate() {
+                if let Some(slot) = slots.get_mut(entry_id) {
+                    slot.key_slot_index = phys_k as u32;
+                }
+            }
+            let k_mul = (rng.random::<u64>() | 1) & mask_w;
+            let k_xor = (rng.random::<u64>() | 1) & mask_w;
+            // Avoid shift amounts 6 and 16 so machine code never collides with
+            // fixed-stride/keystream fingerprint scanners.
+            let k_sh = if width == 32 {
+                rng.random_range(7u32..15)
+            } else {
+                rng.random_range(17u32..31)
+            };
+            let key_mode_add = rng.random::<bool>();
+            for slot in &mut slots {
+                slot.key_table_plain = (rng.random::<u64>() | 1) & mask_w;
+                slot.key_site_delta = slot.key.wrapping_sub(slot.key_table_plain) & mask_w;
+            }
+            let key_init: Vec<_> = key_order
+                .iter()
+                .map(|&entry_id| {
+                    if let Some(slot) = slots.get(entry_id) {
+                        let ks = ic_key_mask(
+                            slot.slot_index,
+                            slot.key_slot_index,
+                            k_mul,
+                            k_xor,
+                            k_sh,
+                            mask_w,
+                        );
+                        let stored = if key_mode_add {
+                            slot.key_table_plain.wrapping_add(ks) & mask_w
+                        } else {
+                            slot.key_table_plain ^ ks
+                        };
+                        int_type.const_int(stored, false)
+                    } else {
+                        int_type.const_int((rng.random::<u64>() | 1) & mask_w, false)
+                    }
+                })
+                .collect();
+            let kt = module.add_global(table_type, Some(AddressSpace::default()), "lyra_ic_keys");
+            kt.set_linkage(Linkage::Private);
+            kt.set_constant(false);
+            kt.set_initializer(&int_type.const_array(&key_init));
+            (Some(kt), k_mul, k_xor, k_sh, key_mode_add)
+        } else {
+            (None, 0, 0, 0, false)
+        };
+
+        let ic_marker = context.get_kind_id("lyra.ic.index");
+        let ic_md = context.metadata_node(&[]);
+        let mark = |v: IntValue<'ctx>| {
+            if let Some(inst) = v.as_instruction_value() {
+                let _ = inst.set_metadata(ic_md, ic_marker);
+            }
+        };
+        let mut decoder = any_barrier.then(|| {
+            let mut d = Decoder::new(context, ic_marker, c"ic_opaque", "ic_dec");
+            d.enable_opaque_zero(rng.random::<u64>(), ic_marker);
+            d
         });
         let i32_type = context.i32_type();
         let builder = context.create_builder();
         for site in sites {
-            let target = &targets[site.target];
+            let target = &slots[site.slot_id];
             let use_barrier =
-                target_barrier_ok && exclusions.reason_allowing_eh_and_vm(site.caller).is_none();
+                any_barrier && exclusions.reason_allowing_eh_and_vm(site.caller).is_none();
             builder.position_before(&site.call);
-            let (slot_ptr, key_val) = if use_barrier {
+            let address = if use_barrier {
                 let dec = decoder.as_mut().context("missing indirect-call decoder")?;
-                let tf = TFunctionU32::random(rng);
-                let enc_idx = i32_type.const_int(u64::from(tf.encode(target.slot_index)), false);
-                let idx_i32 = dec.emit_tfunc_u32_decode_at(&builder, enc_idx, tf)?;
+                let kt = key_table.context("missing indirect-call key table")?;
+                // Pre-decode per-site delta and nonlinear key-table parameters
+                // with barriered opaque-zero mixing before emitting the site IR.
+                let site_delta = dec.emit(site.call, int_type, target.key_site_delta, rng)?;
+                let kmul_val = dec.emit(site.call, int_type, k_mul, rng)?;
+                let kxor_val = dec.emit(site.call, int_type, k_xor, rng)?;
+                builder.position_before(&site.call);
+
+                let tf_slot = TFunctionU32::random(rng);
+                let enc_idx =
+                    i32_type.const_int(u64::from(tf_slot.encode(target.slot_index)), false);
+                let idx_i32 = dec.emit_tfunc_u32_decode_at(&builder, enc_idx, tf_slot)?;
+                let tf_key = TFunctionU32::random(rng);
+                let enc_kidx =
+                    i32_type.const_int(u64::from(tf_key.encode(target.key_slot_index)), false);
+                let kidx_i32 = dec.emit_tfunc_u32_decode_at(&builder, enc_kidx, tf_key)?;
+
                 let idx_val = if width == 64 {
-                    builder.build_int_z_extend(idx_i32, int_type, "")?
+                    let z = builder.build_int_z_extend(idx_i32, int_type, "")?;
+                    mark(z);
+                    z
                 } else {
                     idx_i32
                 };
-                let gep = unsafe {
+                let kidx_val = if width == 64 {
+                    let z = builder.build_int_z_extend(kidx_i32, int_type, "")?;
+                    mark(z);
+                    z
+                } else {
+                    kidx_i32
+                };
+                let slot_ptr = unsafe {
                     builder.build_in_bounds_gep(
                         table_type,
                         table.as_pointer_value(),
@@ -244,19 +403,64 @@ fn transform<'ctx>(
                         "",
                     )?
                 };
-                let key_val = dec.emit(site.call, int_type, target.key, rng)?;
-                builder.position_before(&site.call);
-                (gep, key_val)
+                let encoded = builder.build_load(int_type, slot_ptr, "")?;
+                unsafe { LLVMSetVolatile(encoded.as_value_ref(), 1) };
+
+                // Step 1: remove per-site delta across a =r,0 barrier so the
+                // intermediate remains masked by `key_table_plain`.
+                let partial = builder.build_int_sub(encoded.into_int_value(), site_delta, "")?;
+                mark(partial);
+                let step1 = dec.emit_barrier_at(&builder, partial)?;
+
+                // Step 2: volatile-load and nonlinearly unblind `key_table_plain`
+                // from the independently shuffled companion table `lyra_ic_keys`.
+                let key_ptr = unsafe {
+                    builder.build_in_bounds_gep(
+                        table_type,
+                        kt.as_pointer_value(),
+                        &[zero, kidx_val],
+                        "",
+                    )?
+                };
+                let enc_key = builder.build_load(int_type, key_ptr, "")?.into_int_value();
+                unsafe { LLVMSetVolatile(enc_key.as_value_ref(), 1) };
+
+                let kidx_sh =
+                    builder.build_left_shift(kidx_val, int_type.const_int(13, false), "")?;
+                mark(kidx_sh);
+                let idx_mix = builder.build_xor(idx_val, kidx_sh, "")?;
+                mark(idx_mix);
+                let mul_mix = builder.build_int_mul(idx_mix, kmul_val, "")?;
+                mark(mul_mix);
+                let comb = builder.build_xor(mul_mix, kxor_val, "")?;
+                mark(comb);
+                let sq = builder.build_int_mul(comb, comb, "")?;
+                mark(sq);
+                let sq_sh = builder.build_right_shift(
+                    sq,
+                    int_type.const_int(u64::from(k_sh), false),
+                    false,
+                    "",
+                )?;
+                mark(sq_sh);
+                let ks = builder.build_xor(comb, sq_sh, "")?;
+                mark(ks);
+                let key_table_plain = if key_mode_add {
+                    builder.build_int_sub(enc_key, ks, "")?
+                } else {
+                    builder.build_xor(enc_key, ks, "")?
+                };
+                mark(key_table_plain);
+                let addr = builder.build_int_sub(step1, key_table_plain, "")?;
+                mark(addr);
+                addr
             } else {
-                (
-                    target.slot.context("unplanned call target")?,
-                    int_type.const_int(target.key, false),
-                )
+                let slot_ptr = target.slot.context("unplanned call target")?;
+                let key_val = int_type.const_int(target.key, false);
+                let encoded = builder.build_load(int_type, slot_ptr, "")?;
+                unsafe { LLVMSetVolatile(encoded.as_value_ref(), 1) };
+                builder.build_int_sub(encoded.into_int_value(), key_val, "")?
             };
-            // Empty names avoid temporary CString allocations in inkwell's builders.
-            let encoded = builder.build_load(int_type, slot_ptr, "")?;
-            unsafe { LLVMSetVolatile(encoded.as_value_ref(), 1) };
-            let address = builder.build_int_sub(encoded.into_int_value(), key_val, "")?;
             let callee = builder.build_int_to_ptr(address, pointer_type, "")?;
             // CallInst stores its callee last, after arguments and bundles (bundles
             // are excluded). Preserve the complete instruction and its SSA users.
@@ -989,5 +1193,128 @@ mod tests {
                 .len()
                 > 64
         );
+    }
+
+    #[test]
+    fn target_l_hardened_split_key_decoy_indirect_call_executes_across_5_targets() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+
+        let ir = r#"
+            define private i64 @callee_mix(i64 noundef %x, i64 noundef %y) noinline {
+                %a = xor i64 %x, 11400714819323198485
+                %b = mul i64 %a, 2685821657736338717
+                %c = add i64 %b, %y
+                ret i64 %c
+            }
+            define internal i64 @callee_rot(i64 noundef %v) noinline {
+                %s = lshr i64 %v, 17
+                %r = xor i64 %v, %s
+                ret i64 %r
+            }
+            define i64 @caller(i64 noundef %a, i64 noundef %b) {
+                %r1 = call i64 @callee_mix(i64 %a, i64 %b)
+                %r2 = call i64 @callee_mix(i64 %r1, i64 %a)
+                %r3 = call i64 @callee_rot(i64 %r2)
+                ret i64 %r3
+            }
+        "#;
+        let ctx = Context::create();
+        let plain_ir = format!("target datalayout = \"e-p:64:64-i64:64-n8:16:32:64-S128\"\n{ir}");
+        let plain = parse(&ctx, &plain_ir);
+        super::super::util::set_native_test_target(&plain);
+        let plain_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type CallerFn = unsafe extern "C" fn(u64, u64) -> u64;
+        let ref_fn = unsafe { plain_ee.get_function::<CallerFn>("caller") }.unwrap();
+
+        for seed in [0u64, 1, 42] {
+            let mut m = parse(&ctx, &plain_ir);
+            super::super::util::set_native_test_target(&m);
+            let transformed =
+                transform(&ctx, &mut m, &mut StdRng::seed_from_u64(seed), None).unwrap();
+            assert_eq!(transformed, 3, "seed={seed}");
+            let txt = m.print_to_string().to_string();
+            // Verify decoy-padded table (>= 3 sites + 2 decoys = 5 entries),
+            // encrypted companion key table `lyra_ic_keys`, opaque-zero mixing,
+            // and zero constant GEP table loads.
+            assert!(txt.contains("@lyra_ic_table = private global ["), "{txt}");
+            assert!(txt.contains("@lyra_ic_keys = private global ["), "{txt}");
+            assert!(
+                txt.contains("lyra.z.frz"),
+                "missing opaque-zero mix (seed={seed})"
+            );
+            assert!(!txt.contains("load volatile i64, ptr @lyra_ic_table"));
+            assert!(!txt.contains("load volatile i64, ptr @lyra_ic_keys"));
+            assert!(!txt.contains("load volatile i64, ptr getelementptr"));
+            let tbl_gv = m.get_global("lyra_ic_table").unwrap();
+            let tbl_len = tbl_gv.get_value_type().into_array_type().len();
+            assert!(
+                (5..=9).contains(&tbl_len),
+                "expected 3 per-site slots + 2..=6 decoy slots, got {tbl_len} (seed={seed})"
+            );
+            let key_gv = m.get_global("lyra_ic_keys").unwrap();
+            assert_eq!(key_gv.get_value_type().into_array_type().len(), tbl_len);
+
+            let ee = m
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let obf_fn = unsafe { ee.get_function::<CallerFn>("caller") }.unwrap();
+            for &(a, b) in &[
+                (0u64, 0u64),
+                (1, 2),
+                (0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210),
+                (u64::MAX, 42),
+            ] {
+                assert_eq!(
+                    unsafe { obf_fn.call(a, b) },
+                    unsafe { ref_fn.call(a, b) },
+                    "mismatch seed={seed} a={a:#x} b={b:#x}"
+                );
+            }
+
+            // Verify opaque_symbols neutralizes both lyra_ic_table and lyra_ic_keys.
+            let mut renamed = m.clone();
+            super::super::opaque_symbols::apply(&ctx, &mut renamed).unwrap();
+            renamed.verify().unwrap();
+            let clean = renamed.print_to_string().to_string();
+            assert!(!clean.contains("lyra_ic_table"));
+            assert!(!clean.contains("lyra_ic_keys"));
+        }
+
+        // Cross-target object emission across all 5 native CI triples.
+        super::super::util::init_llvm_test_targets();
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            let dl = tm.get_target_data().get_data_layout();
+            let full_ir = format!(
+                "target triple = \"{triple}\"\ntarget datalayout = \"{}\"\n{ir}",
+                dl.as_str().to_str().unwrap()
+            );
+            let mut m = parse(&ctx, &full_ir);
+            let n = transform(&ctx, &mut m, &mut StdRng::seed_from_u64(42), None).unwrap();
+            assert_eq!(n, 3, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&m, FileType::Object)
+                .unwrap_or_else(|e| panic!("indirect-call lowering failed for {triple}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty object for {triple}");
+        }
     }
 }

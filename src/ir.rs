@@ -1420,6 +1420,10 @@ fn strip_temporary_flatten_acyclic(module: &inkwell::module::Module<'_>) {
             inkwell::attributes::AttributeLoc::Function,
             "lyra.flatten.acyclic",
         );
+        f.remove_string_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            "lyra.flatten.cold",
+        );
         cur = f.get_next_function();
     }
 }
