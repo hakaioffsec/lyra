@@ -772,6 +772,8 @@ fn poison_free_intrinsic_call<'ctx>(
         || name.starts_with("llvm.smax.")
         || name.starts_with("llvm.umin.")
         || name.starts_with("llvm.umax.")
+        || name.starts_with("llvm.scmp.")
+        || name.starts_with("llvm.ucmp.")
         || name.starts_with("llvm.uadd.sat.")
         || name.starts_with("llvm.usub.sat.")
         || name.starts_with("llvm.sadd.sat.")

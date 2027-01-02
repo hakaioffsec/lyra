@@ -23446,4 +23446,162 @@ f:
             );
         }
     }
+
+    #[test]
+    fn target_n_vm_supports_scmp_ucmp_fptosat_and_inline_mem_intrinsics() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+declare i8 @llvm.scmp.i8.i64(i64, i64)
+declare i8 @llvm.ucmp.i8.i64(i64, i64)
+declare i8 @llvm.scmp.i8.i128(i128, i128)
+declare i32 @llvm.fptosi.sat.i32.f64(double)
+declare i64 @llvm.fptoui.sat.i64.f32(float)
+declare void @llvm.memcpy.inline.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64 immarg, i1 immarg)
+declare void @llvm.memset.inline.p0.i64(ptr writeonly, i8, i64 immarg, i1 immarg)
+
+define i64 @cmp_and_sat_and_inline_mem(i64 noundef %a, i64 noundef %b, double noundef %fd, float noundef %ff) {
+entry:
+  %buf = alloca [16 x i8], align 8
+  %src = alloca [16 x i8], align 8
+  call void @llvm.memset.inline.p0.i64(ptr align 8 %src, i8 90, i64 16, i1 true)
+  store i64 %a, ptr %src, align 8
+  call void @llvm.memcpy.inline.p0.p0.i64(ptr align 8 %buf, ptr align 8 %src, i64 16, i1 false)
+  %loaded = load i64, ptr %buf, align 8
+  %sc = call i8 @llvm.scmp.i8.i64(i64 %a, i64 %b)
+  %uc = call i8 @llvm.ucmp.i8.i64(i64 %a, i64 %b)
+  %a128 = sext i64 %a to i128
+  %b128 = sext i64 %b to i128
+  %s128 = call i8 @llvm.scmp.i8.i128(i128 %a128, i128 %b128)
+  %si = call i32 @llvm.fptosi.sat.i32.f64(double %fd)
+  %ui = call i64 @llvm.fptoui.sat.i64.f32(float %ff)
+  %sc64 = sext i8 %sc to i64
+  %uc64 = sext i8 %uc to i64
+  %s128_64 = sext i8 %s128 to i64
+  %si64 = sext i32 %si to i64
+  %m0 = xor i64 %loaded, %ui
+  %m1 = add i64 %m0, %si64
+  %m2 = add i64 %m1, %sc64
+  %m3 = xor i64 %m2, %uc64
+  %out = add i64 %m3, %s128_64
+  call void @llvm.memset.inline.p0.i64(ptr align 8 %buf, i8 0, i64 16, i1 true)
+  ret i64 %out
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let p_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type TargetFn = unsafe extern "C" fn(i64, i64, f64, f32) -> i64;
+        let pf = unsafe { p_ee.get_function::<TargetFn>("cmp_and_sat_and_inline_mem") }.unwrap();
+
+        let cases: &[(i64, i64, f64, f32)] = &[
+            (0, 0, 0.0, 0.0),
+            (-1, 1, 123.75, 42.5),
+            (1, -1, -99999.25, -5.0),
+            (i64::MIN, i64::MAX, 1e20, 1e30),
+            (i64::MAX, i64::MIN, -1e20, f32::NAN),
+            (42, 42, f64::NAN, f32::INFINITY),
+        ];
+
+        for &seed in &[0u64, 42] {
+            let mut obf = parse(&ctx, ir);
+            util::set_native_test_target(&obf);
+            let st = transform_with_config(
+                &mut obf,
+                &mut StdRng::seed_from_u64(seed),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: false,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                st.functions, 1,
+                "expected cmp_and_sat_and_inline_mem virtualized"
+            );
+            obf.verify().unwrap();
+            let o_ee = obf
+                .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                .unwrap();
+            let of =
+                unsafe { o_ee.get_function::<TargetFn>("cmp_and_sat_and_inline_mem") }.unwrap();
+            for &(a, b, fd, ff) in cases {
+                assert_eq!(
+                    unsafe { of.call(a, b, fd, ff) },
+                    unsafe { pf.call(a, b, fd, ff) },
+                    "mismatch seed={seed} a={a} b={b} fd={fd} ff={ff}"
+                );
+            }
+        }
+
+        // Cross-target object emission across all 5 native CI triples.
+        util::init_llvm_test_targets();
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&ctx, ir);
+            m.set_triple(&TargetTriple::create(triple));
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: false,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: false,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 1, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&m, FileType::Object)
+                .unwrap_or_else(|e| panic!("target N VM lowering failed for {triple}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty object for {triple}");
+        }
+    }
 }
