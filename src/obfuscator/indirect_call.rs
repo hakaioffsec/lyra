@@ -1256,6 +1256,15 @@ mod tests {
             let key_gv = m.get_global("lyra_ic_keys").unwrap();
             assert_eq!(key_gv.get_value_type().into_array_type().len(), tbl_len);
 
+            // Verify opaque_symbols neutralizes both lyra_ic_table and lyra_ic_keys
+            // BEFORE MCJIT mutates the module (AArch64 ELF/COFF GlobalMerge).
+            let mut renamed = m.clone();
+            super::super::opaque_symbols::apply(&ctx, &mut renamed).unwrap();
+            renamed.verify().unwrap();
+            let clean = renamed.print_to_string().to_string();
+            assert!(!clean.contains("lyra_ic_table"));
+            assert!(!clean.contains("lyra_ic_keys"));
+
             let ee = m
                 .create_jit_execution_engine(OptimizationLevel::Aggressive)
                 .unwrap();
@@ -1272,14 +1281,6 @@ mod tests {
                     "mismatch seed={seed} a={a:#x} b={b:#x}"
                 );
             }
-
-            // Verify opaque_symbols neutralizes both lyra_ic_table and lyra_ic_keys.
-            let mut renamed = m.clone();
-            super::super::opaque_symbols::apply(&ctx, &mut renamed).unwrap();
-            renamed.verify().unwrap();
-            let clean = renamed.print_to_string().to_string();
-            assert!(!clean.contains("lyra_ic_table"));
-            assert!(!clean.contains("lyra_ic_keys"));
         }
 
         // Cross-target object emission across all 5 native CI triples.
