@@ -69,7 +69,7 @@ const MAX_RECORDS: u64 = 512;
 const MAX_REGISTERS: u64 = 256;
 const MAX_ADDED_INSTRUCTIONS: u64 = 4096;
 const MAX_ADDED_INSTRUCTIONS_OPAQUE: u64 = 14336;
-const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 76000;
+const MAX_ADDED_INSTRUCTIONS_THREADED: u64 = 96000;
 const REASONS: [&str; 11] = [
     "unsafe_function",
     "block_budget",
@@ -18860,7 +18860,7 @@ join:
         assert!(
             ir_out.contains("define internal fastcc i32 @__lyra_vm_a2b_32(i32 ")
                 && ir_out.contains("vm.a2b.ks"),
-            "expected keyed 4-arg A2B helper @__lyra_vm_a2b_32"
+            "expected keyed 3-arg split-prefix A2B helper @__lyra_vm_a2b_32"
         );
 
         let ee_orig = orig
@@ -22758,7 +22758,7 @@ entry:
                     && mod_ir.contains("vm.wds.prot")
                     && mod_ir.contains("vm.wds.ss")
                     && mod_ir.contains("vm.wds.d.enc")
-                    && mod_ir.contains("vm.wds.ord"),
+                    && (mod_ir.contains("vm.wds.ord") || mod_ir.contains("vm.cm.oob")),
                 "expected isolated OuterDomCtx (vm.odomctx) + dispersed caller-side E_inner decode/encode (vm.rds.* / vm.wds.*) (seed={seed} shared={shared_engine})"
             );
 
@@ -23601,6 +23601,345 @@ entry:
             let obj = tm
                 .write_to_memory_buffer(&m, FileType::Object)
                 .unwrap_or_else(|e| panic!("target N VM lowering failed for {triple}: {e}"));
+            assert!(!obj.as_slice().is_empty(), "empty object for {triple}");
+        }
+    }
+
+    #[test]
+    fn target_o_split_prefix_a2b_operand_tag22_zero_coexist_commit_and_decoys() {
+        use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetTriple};
+        let ir = r#"
+define i64 @target_o_oracle(i64 noundef %a, i64 noundef %b, i32 noundef %c, i32 noundef %d) "lyra.vm.force" {
+entry:
+  %s0 = add i32 %c, %d
+  %s1 = sub i32 %s0, 17
+  %s2 = xor i32 %s1, %c
+  %s3 = add i32 %s2, %d
+  %s4 = mul i32 %s3, 3
+  %s5 = add i32 %s4, %s1
+  %s6 = lshr i32 %s5, 3
+  %s6a = ashr i32 %s4, 2
+  %s6b = shl i32 %s6, 1
+  %s6c = or i32 %s6a, %s6b
+  %s7 = xor i32 %s6c, %s2
+  %s8 = add i32 %s7, %s0
+  %s9 = or i32 %s8, 1
+  %sd = udiv i32 %s4, %s9
+  %sr = urem i32 %s5, %s9
+  %eq32 = icmp eq i32 %sd, %sr
+  %ne32 = icmp ne i32 %s8, %c
+  %c16 = trunc i32 %s8 to i16
+  %d16 = trunc i32 %c to i16
+  %eq16 = icmp eq i16 %c16, %d16
+  %ult32 = icmp ult i32 %s5, %d
+  %sgt32 = icmp sgt i32 %s7, %c
+  %sel32a = select i1 %eq32, i32 %s3, i32 %sd
+  %sel32b = select i1 %ne32, i32 %sel32a, i32 %sr
+  %sel32c = select i1 %ult32, i32 %sel32b, i32 %s4
+  %sel32d = select i1 %eq16, i32 %sel32c, i32 %s5
+  %sel32 = select i1 %sgt32, i32 %sel32d, i32 %s8
+  %ext = zext i32 %sel32 to i64
+  %sext = sext i32 %s7 to i64
+  %w0 = add i64 %a, %b
+  %w1 = xor i64 %w0, %a
+  %w2 = add i64 %w1, %b
+  %w3 = sub i64 %w2, 1234567
+  %w4 = mul i64 %w3, 5
+  %w5 = lshr i64 %w4, 7
+  %w5a = ashr i64 %w4, 5
+  %w5b = shl i64 %w5, 3
+  %w5c = or i64 %w5a, %w5b
+  %w6 = xor i64 %w5c, %sext
+  %w7 = add i64 %w6, %a
+  %w7o = or i64 %w7, 1
+  %wd = udiv i64 %a, %w7o
+  %wr = urem i64 %b, %w7o
+  %eq64 = icmp eq i64 %wd, %wr
+  %slt64 = icmp slt i64 %w3, %a
+  %ugt64 = icmp ugt i64 %w6, %b
+  %w8a = select i1 %eq64, i64 %wd, i64 %wr
+  %w8b = select i1 %slt64, i64 %w8a, i64 %w4
+  %w8 = select i1 %ugt64, i64 %w8b, i64 %w7
+  %w9 = add i64 %w8, %ext
+  %tag = and i32 %sel32, 3
+  switch i32 %tag, label %sw3 [
+    i32 0, label %sw0
+    i32 1, label %sw1
+    i32 2, label %sw2
+  ]
+
+sw0:
+  %e0 = xor i64 %w9, 4919
+  %e1 = add i64 %e0, %a
+  %e2 = sub i64 %e1, %w1
+  br label %join
+
+sw1:
+  %n0 = add i64 %w9, %w1
+  %n1 = xor i64 %n0, %ext
+  %n2 = add i64 %n1, %b
+  br label %join
+
+sw2:
+  %m0 = mul i64 %w9, 2862933555777941757
+  %m1 = add i64 %m0, %a
+  %m2 = xor i64 %m1, %w2
+  br label %join
+
+sw3:
+  %k0 = sub i64 %w9, %b
+  %k1 = xor i64 %k0, 305419896
+  %k2 = add i64 %k1, %ext
+  br label %join
+
+join:
+  %res = phi i64 [ %e2, %sw0 ], [ %n2, %sw1 ], [ %m2, %sw2 ], [ %k2, %sw3 ]
+  ret i64 %res
+}
+
+define i64 @target_o_peer(i64 noundef %x, i64 noundef %y, i32 noundef %u, i32 noundef %v) "lyra.vm.force" {
+entry:
+  %r0 = call i64 @target_o_oracle(i64 %x, i64 %y, i32 %u, i32 %v)
+  %t0 = add i32 %u, %v
+  %t1 = add i32 %t0, 91
+  %t2 = xor i32 %t1, %v
+  %eq = icmp eq i32 %t2, %u
+  %t3 = select i1 %eq, i32 %t0, i32 %t2
+  %r1 = call i64 @target_o_oracle(i64 %r0, i64 %x, i32 %t3, i32 %t1)
+  %out = xor i64 %r0, %r1
+  ret i64 %out
+}
+"#;
+        let ctx = Context::create();
+        let plain = parse(&ctx, ir);
+        util::set_native_test_target(&plain);
+        let p_ee = plain
+            .create_jit_execution_engine(OptimizationLevel::Aggressive)
+            .unwrap();
+        type TargetFn = unsafe extern "C" fn(i64, i64, i32, i32) -> i64;
+        let pf_oracle = unsafe { p_ee.get_function::<TargetFn>("target_o_oracle") }.unwrap();
+        let pf_peer = unsafe { p_ee.get_function::<TargetFn>("target_o_peer") }.unwrap();
+
+        let cases: &[(i64, i64, i32, i32)] = &[
+            (0, 0, 0, 0),
+            (1, 2, 3, 4),
+            (
+                0x1122_3344_5566_7788u64 as i64,
+                0x99aa_bbcc_ddee_ff00u64 as i64,
+                0x1234_5678,
+                0x9abc_def0u32 as i32,
+            ),
+            (i64::MIN, i64::MAX, i32::MIN, i32::MAX),
+            (-1, 1, -1, 1),
+            (1234567, 0, 17, 0),
+        ];
+
+        for &seed in &[0u64, 42] {
+            for &(shared_engine, stack_bytecode) in &[(false, false), (true, true)] {
+                let mut obf = parse(&ctx, ir);
+                util::set_native_test_target(&obf);
+                let st = transform_with_config(
+                    &mut obf,
+                    &mut StdRng::seed_from_u64(seed),
+                    None,
+                    VmConfig {
+                        superinstructions: shared_engine,
+                        handler_diversify: true,
+                        keyed_bytecode: true,
+                        handler_nonlinear: true,
+                        opaque_dispatch: true,
+                        threaded_dispatch: true,
+                        skip_loops: false,
+                        outline_loops: false,
+                        shared_engine,
+                        inline_callees: false,
+                        outline_islands: false,
+                        stack_bytecode,
+                        max_functions: 4,
+                    },
+                    &HashSet::new(),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(st.functions, 2, "seed={seed} shared={shared_engine}");
+                obf.verify().unwrap();
+
+                // Prong 1: Split-prefix A2B helpers MUST take exactly 3 params
+                // `(P2In, G2In, TKey)` with zero `MOut` or Shift=1/2 inside the helper.
+                let mut a2b_helpers = 0usize;
+                let mut rf_helpers = 0usize;
+                let mut wr_helpers = 0usize;
+                let mut eq_helpers = 0usize;
+                for f in obf.get_functions() {
+                    let name = f.get_name().to_str().unwrap_or("");
+                    if name.starts_with("__lyra_vm_a2b_32") || name.starts_with("__lyra_vm_a2b_64")
+                    {
+                        a2b_helpers += 1;
+                        assert_eq!(
+                            f.count_params(),
+                            3,
+                            "split-prefix A2B helper {name} must take exactly 3 args (no MOut)"
+                        );
+                        let fn_ir = f.print_to_string().to_string();
+                        assert!(
+                            !fn_ir.contains("vm.a2b.pmb")
+                                && !fn_ir.contains("vm.a2b.p0")
+                                && !fn_ir.contains(", 2\n")
+                                && fn_ir.contains(", 4\n")
+                                && fn_ir.contains("vm.a2b.c"),
+                            "split-prefix A2B helper {name} must start at Shift=4 with no P0/MOut:\n{fn_ir}"
+                        );
+                    } else if name.starts_with("__lyra_vm_read_32")
+                        || name.starts_with("__lyra_vm_read_64")
+                    {
+                        let fn_ir = f.print_to_string().to_string();
+                        assert!(
+                            !fn_ir.contains(".vk") && !fn_ir.contains(".lxk") && !fn_ir.contains(".fiw"),
+                            "shared read helper {name} must NOT observe per-register Key22:\n{fn_ir}"
+                        );
+                    } else if name.starts_with("__lyra_vm_read_f_32")
+                        || name.starts_with("__lyra_vm_read_f_64")
+                    {
+                        rf_helpers += 1;
+                        let fn_ir = f.print_to_string().to_string();
+                        assert!(
+                            fn_ir.contains("vm.rf.ot.t22")
+                                && fn_ir.contains("vm.rf.tkc")
+                                && fn_ir.contains("vm.rf.nodom"),
+                            "Prong 3 operand Tag22 / dom-skip check missing in {name}:\n{fn_ir}"
+                        );
+                    } else if name.starts_with("__lyra_vm_write_32")
+                        || name.starts_with("__lyra_vm_write_64")
+                    {
+                        wr_helpers += 1;
+                        let fn_ir = f.print_to_string().to_string();
+                        assert!(
+                            fn_ir.contains("decoy:")
+                                && fn_ir.contains("vm.ww.d01")
+                                && fn_ir.contains("vm.ww.dtag")
+                                && !fn_ir.contains(".vk")
+                                && !fn_ir.contains(".lxk")
+                                && !fn_ir.contains(".fiw"),
+                            "Prong 5 scattered tag-verified decoy refresh or zero-Key22 isolation missing in {name}:\n{fn_ir}"
+                        );
+                    } else if name.starts_with("__lyra_vm_eq_") {
+                        eq_helpers += 1;
+                    }
+                }
+                assert!(
+                    a2b_helpers >= 1
+                        && wr_helpers >= 1
+                        && (stack_bytecode || rf_helpers >= 1)
+                        && (shared_engine || eq_helpers >= 1),
+                    "expected split-prefix A2B ({a2b_helpers}), read_f ({rf_helpers}), write ({wr_helpers}), and eq ({eq_helpers}) helpers (shared={shared_engine} stack_bytecode={stack_bytecode})"
+                );
+
+                let mod_ir = obf.print_to_string().to_string();
+                let has_key22_enc = mod_ir.contains("vm.wds.lxk")
+                    || mod_ir.contains("vm.cmd.lxk")
+                    || mod_ir.contains("vm.de.lxk");
+                let has_key22_dec = mod_ir.contains("vm.rds.lxk") || mod_ir.contains("vm.dd.lxk");
+                let has_key22_baked = mod_ir.contains("vm.vr.bk")
+                    && (mod_ir.contains("vm.rds.fi") || mod_ir.contains("vm.dd.fi"));
+                let has_goubin_b2a = mod_ir.contains("vm.b2a.t0")
+                    && mod_ir.contains("vm.b2a.g2")
+                    && mod_ir.contains("vm.b2a.s0")
+                    && !mod_ir.contains("vm.b2a.and");
+                let has_split_epsh = mod_ir.contains(".epsa");
+                let has_eidx = mod_ir.contains("vm.cb.eidx");
+                let has_didx = mod_ir.contains("vm.cm.didx");
+                let has_oob = mod_ir.contains("vm.cm.oob");
+                let has_p2in = mod_ir.contains("vm.a2b.p2in");
+                let has_g2in = mod_ir.contains("vm.a2b.g2in");
+                let has_eqbl = eq_helpers == 0
+                    || (mod_ir.contains("vm.eq.bl") && mod_ir.contains("vm.eq.lab"));
+                assert!(
+                    has_key22_enc
+                        && has_key22_dec
+                        && has_key22_baked
+                        && has_goubin_b2a
+                        && has_split_epsh
+                        && has_eidx
+                        && has_didx
+                        && has_oob
+                        && has_p2in
+                        && has_g2in
+                        && has_eqbl,
+                    "missing Target O v4 markers (seed={seed} shared={shared_engine} stack={stack_bytecode}: enc={has_key22_enc} dec={has_key22_dec} baked={has_key22_baked} b2a={has_goubin_b2a} epsh={has_split_epsh} eidx={has_eidx} didx={has_didx} oob={has_oob} p2in={has_p2in} g2in={has_g2in} eqbl={has_eqbl})"
+                );
+
+                let o_ee = obf
+                    .create_jit_execution_engine(OptimizationLevel::Aggressive)
+                    .unwrap();
+                let of_oracle =
+                    unsafe { o_ee.get_function::<TargetFn>("target_o_oracle") }.unwrap();
+                let of_peer = unsafe { o_ee.get_function::<TargetFn>("target_o_peer") }.unwrap();
+                for &(a, b, c, d) in cases {
+                    assert_eq!(
+                        unsafe { of_oracle.call(a, b, c, d) },
+                        unsafe { pf_oracle.call(a, b, c, d) },
+                        "oracle mismatch seed={seed} shared={shared_engine}"
+                    );
+                    assert_eq!(
+                        unsafe { of_peer.call(a, b, c, d) },
+                        unsafe { pf_peer.call(a, b, c, d) },
+                        "peer mismatch seed={seed} shared={shared_engine}"
+                    );
+                }
+            }
+        }
+
+        // Cross-target object emission across all 5 native CI triples.
+        util::init_llvm_test_targets();
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ] {
+            let mut m = parse(&ctx, ir);
+            m.set_triple(&TargetTriple::create(triple));
+            let target = Target::from_triple(&TargetTriple::create(triple)).unwrap();
+            let tm = target
+                .create_target_machine(
+                    &TargetTriple::create(triple),
+                    "generic",
+                    "",
+                    OptimizationLevel::Aggressive,
+                    RelocMode::PIC,
+                    CodeModel::Default,
+                )
+                .unwrap();
+            m.set_data_layout(&tm.get_target_data().get_data_layout());
+            let st = transform_with_config(
+                &mut m,
+                &mut StdRng::seed_from_u64(42),
+                None,
+                VmConfig {
+                    superinstructions: true,
+                    handler_diversify: true,
+                    keyed_bytecode: true,
+                    handler_nonlinear: true,
+                    opaque_dispatch: true,
+                    threaded_dispatch: true,
+                    skip_loops: false,
+                    outline_loops: false,
+                    shared_engine: true,
+                    inline_callees: false,
+                    outline_islands: false,
+                    stack_bytecode: true,
+                    max_functions: 4,
+                },
+                &HashSet::new(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(st.functions, 2, "triple={triple}");
+            m.verify().unwrap();
+            let obj = tm
+                .write_to_memory_buffer(&m, FileType::Object)
+                .unwrap_or_else(|e| panic!("Target O VM lowering failed for {triple}: {e}"));
             assert!(!obj.as_slice().is_empty(), "empty object for {triple}");
         }
     }
