@@ -15,6 +15,8 @@ Obfuscation raises analysis cost; it does not guarantee secrecy, universal analy
 
 ![Runtime overhead across real unmodified OSS workloads including rust-analyzer, sqlite3, fmt, lz4_flex, zlib, and serde_json](docs/assets/perf-benchmarks.png)
 
+![Blind agentic LLM-RE evaluation on stripped Linux x86-64 maxproj across gpt-6.3-astra and gemini-4-carbon with Karyo v0.3.0+ and IDA Pro 9.1](docs/assets/blind-llm-eval.png)
+
 ## Requirements
 
 - **Rust 1.101.0** (reference pin for building Lyra from source and Rust projects) **or a Rust nightly toolchain backed by LLVM 23** (for Cargo / `lyra cargo` / `lyra inspect --project` via `--toolchain nightly`, `+nightly`, `RUSTUP_TOOLCHAIN`, or `rust-toolchain.toml`; incompatible LLVM major versions fail closed)
