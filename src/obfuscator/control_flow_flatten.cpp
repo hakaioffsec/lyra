@@ -1,6 +1,7 @@
 // Copyright (c) 2025 Hakai Offensive Security.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "loop_analysis.h"
 #include "llvm-c/Core.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -306,6 +307,8 @@ bool unsupportedSwitch(const SwitchInst &SI) {
 // since the caller must never continue with a partially transformed module.
 extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
                                         bool Keyed, bool Distributed,
+                                        const LLVMValueRef *DefinedValsPtr,
+                                        size_t NumDefinedVals,
                                         FlattenStats *Stats) {
   if (!Stats)
     return -1;
@@ -558,6 +561,16 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   DominatorTree OrigDT(*F);
   LoopInfo OrigLI(OrigDT);
   const bool OriginallyAcyclic = OrigLI.empty();
+  bool OriginallyHot = false;
+  if (!OriginallyAcyclic) {
+    for (const BasicBlock &BB : *F) {
+      if (lyra::isHotLoopBlock(&BB, OrigLI)) {
+        OriginallyHot = true;
+        break;
+      }
+    }
+  }
+  const bool OriginallyColdBounded = !OriginallyAcyclic && !OriginallyHot;
   const uint64_t PlannedCases =
       HasWinEH ? ((EntryColorBlocks.size() - 1) + CriticalEdges)
                : (OriginalBlocks - 1 - LandingPads.size() + CriticalEdges);
@@ -665,11 +678,35 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
     ++AllocaPoint;
   // Unlike a temporary marker instruction, this entry instruction stays alive
   // throughout both demotion phases, even when all non-entry PHIs are deleted.
+  SmallPtrSet<const Value *, 32> DefinedVals;
+  if (DefinedValsPtr) {
+    for (size_t I = 0; I != NumDefinedVals; ++I) {
+      if (DefinedValsPtr[I])
+        DefinedVals.insert(unwrap(DefinedValsPtr[I]));
+    }
+  }
+  MDNode *EmptyMD = MDNode::get(Context, {});
+  auto MarkDefinedReloads = [&](AllocaInst *AI, bool OrigDefined) {
+    if (!AI || !OrigDefined)
+      return;
+    for (User *U : AI->users()) {
+      if (auto *LI = dyn_cast<LoadInst>(U))
+        LI->setMetadata(LLVMContext::MD_noundef, EmptyMD);
+    }
+  };
   uint64_t Spills = 0;
-  for (auto I = Registers.rbegin(), E = Registers.rend(); I != E; ++I)
-    Spills += DemoteRegToStack(**I, false, AllocaPoint) != nullptr;
-  for (auto I = Phis.rbegin(), E = Phis.rend(); I != E; ++I)
-    Spills += DemotePHIToStack(*I, AllocaPoint) != nullptr;
+  for (auto I = Registers.rbegin(), E = Registers.rend(); I != E; ++I) {
+    const bool OrigDefined = DefinedVals.contains(*I);
+    AllocaInst *AI = DemoteRegToStack(**I, false, AllocaPoint);
+    Spills += AI != nullptr;
+    MarkDefinedReloads(AI, OrigDefined);
+  }
+  for (auto I = Phis.rbegin(), E = Phis.rend(); I != E; ++I) {
+    const bool OrigDefined = DefinedVals.contains(*I);
+    AllocaInst *AI = DemotePHIToStack(*I, AllocaPoint);
+    Spills += AI != nullptr;
+    MarkDefinedReloads(AI, OrigDefined);
+  }
 
   const uint64_t Cases =
       HasWinEH ? (EntryColorBlocks.size() - 1 - InvokeConts.size())
@@ -1191,6 +1228,8 @@ extern "C" int32_t lyra_flatten_function(LLVMValueRef FRef, uint64_t Seed,
   F->addFnAttr("lyra.flatten");
   if (OriginallyAcyclic)
     F->addFnAttr("lyra.flatten.acyclic");
+  else if (OriginallyColdBounded)
+    F->addFnAttr("lyra.flatten.cold");
   if (Distributed)
     F->addFnAttr("lyra.flatten.distributed");
   Stats->reason = Success;

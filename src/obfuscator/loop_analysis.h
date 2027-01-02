@@ -35,13 +35,117 @@ namespace lyra {
 
 inline constexpr uint64_t kMaxSmallLoopTrips = 16;
 
-// Exact constant-bounded small-loop trip-count analysis: returns the exact
+// Conservative upper bound on a loop-invariant integer expression (<= 64 bits),
+// returning std::nullopt unless provably bounded from constants/masks/shifts.
+inline std::optional<uint64_t>
+computeLoopInvariantUpperBound(const llvm::Value *V, const llvm::Loop *L,
+                               unsigned Depth = 0) {
+  using namespace llvm;
+  if (!V || Depth > 6 || !V->getType()->isIntegerTy() ||
+      !L->isLoopInvariant(const_cast<Value *>(V)))
+    return std::nullopt;
+  unsigned W = V->getType()->getIntegerBitWidth();
+  if (W == 0 || W > 64)
+    return std::nullopt;
+  uint64_t TypeMax = (W == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1u);
+  if (auto *CI = dyn_cast<ConstantInt>(V))
+    return CI->getZExtValue();
+  if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+    if (BO->getOpcode() == Instruction::And) {
+      if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)))
+        return C->getZExtValue();
+      if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(0)))
+        return C->getZExtValue();
+      auto U0 = computeLoopInvariantUpperBound(BO->getOperand(0), L, Depth + 1);
+      auto U1 = computeLoopInvariantUpperBound(BO->getOperand(1), L, Depth + 1);
+      if (U0 && U1)
+        return std::min(*U0, *U1);
+      return U0 ? U0 : U1;
+    }
+    if (BO->getOpcode() == Instruction::LShr) {
+      if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+        uint64_t Sh = C->getZExtValue();
+        if (Sh < W) {
+          auto U0 =
+              computeLoopInvariantUpperBound(BO->getOperand(0), L, Depth + 1);
+          uint64_t Base = U0 ? *U0 : TypeMax;
+          return Base >> Sh;
+        }
+      }
+      return std::nullopt;
+    }
+    if (BO->getOpcode() == Instruction::Add) {
+      auto U0 = computeLoopInvariantUpperBound(BO->getOperand(0), L, Depth + 1);
+      auto U1 = computeLoopInvariantUpperBound(BO->getOperand(1), L, Depth + 1);
+      if (U0 && U1 && *U0 <= TypeMax - *U1)
+        return *U0 + *U1;
+      return std::nullopt;
+    }
+  }
+  if (auto *ZE = dyn_cast<ZExtInst>(V)) {
+    if (auto U0 =
+            computeLoopInvariantUpperBound(ZE->getOperand(0), L, Depth + 1))
+      return *U0;
+    unsigned SrcW = ZE->getSrcTy()->getIntegerBitWidth();
+    if (SrcW > 0 && SrcW < 64)
+      return (UINT64_C(1) << SrcW) - 1u;
+  }
+  if (auto *Sel = dyn_cast<SelectInst>(V)) {
+    auto U0 = computeLoopInvariantUpperBound(Sel->getTrueValue(), L, Depth + 1);
+    auto U1 =
+        computeLoopInvariantUpperBound(Sel->getFalseValue(), L, Depth + 1);
+    if (U0 && U1)
+      return std::max(*U0, *U1);
+  }
+  return std::nullopt;
+}
+
+inline bool isProvablyNonZeroLoopInvariant(const llvm::Value *V,
+                                           const llvm::Loop *L,
+                                           unsigned Depth = 0) {
+  using namespace llvm;
+  if (!V || Depth > 6 || !V->getType()->isIntegerTy() ||
+      !L->isLoopInvariant(const_cast<Value *>(V)))
+    return false;
+  unsigned W = V->getType()->getIntegerBitWidth();
+  if (W == 0 || W > 64)
+    return false;
+  uint64_t TypeMax = (W == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << W) - 1u);
+  if (auto *CI = dyn_cast<ConstantInt>(V))
+    return !CI->isZero();
+  if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+    if (BO->getOpcode() == Instruction::Or) {
+      return isProvablyNonZeroLoopInvariant(BO->getOperand(0), L, Depth + 1) ||
+             isProvablyNonZeroLoopInvariant(BO->getOperand(1), L, Depth + 1);
+    }
+    if (BO->getOpcode() == Instruction::Add) {
+      auto U0 = computeLoopInvariantUpperBound(BO->getOperand(0), L, Depth + 1);
+      auto U1 = computeLoopInvariantUpperBound(BO->getOperand(1), L, Depth + 1);
+      if (U0 && U1 && *U0 <= TypeMax - *U1) {
+        return isProvablyNonZeroLoopInvariant(BO->getOperand(0), L, Depth + 1) ||
+               isProvablyNonZeroLoopInvariant(BO->getOperand(1), L, Depth + 1);
+      }
+      return false;
+    }
+  }
+  if (auto *ZE = dyn_cast<ZExtInst>(V))
+    return isProvablyNonZeroLoopInvariant(ZE->getOperand(0), L, Depth + 1);
+  if (auto *Sel = dyn_cast<SelectInst>(V)) {
+    return isProvablyNonZeroLoopInvariant(Sel->getTrueValue(), L, Depth + 1) &&
+           isProvablyNonZeroLoopInvariant(Sel->getFalseValue(), L, Depth + 1);
+  }
+  return false;
+}
+
+// Exact constant- or mask-bounded small-loop trip-count analysis: returns the
 // maximum body execution count if L is a single-latch, depth-1 loop with no
-// subloops and a constant induction-variable start, step, and exit bound with
-// iteration bound <= kMaxSmallLoopTrips. Supports both rotated (latch-exiting)
-// and unrotated (header-exiting) loops via exact finite APInt stepping so
-// wrap-around and signed/unsigned predicates are always sound.
-// Any nested, multi-latch, non-constant, or > kMaxSmallLoopTrips loop returns
+// subloops and either:
+//   (a) a constant induction-variable start, step, and exit bound with exact
+//       finite APInt stepping <= kMaxSmallLoopTrips, or
+//   (b) a 0-based unit-step induction variable compared against a loop-
+//       invariant expression with provable unsigned upper bound <=
+//       kMaxSmallLoopTrips (e.g., `(steps & 7) + 1`).
+// Any nested, multi-latch, unbounded, or > kMaxSmallLoopTrips loop returns
 // std::nullopt (fail-closed -> treated as hot).
 inline std::optional<uint64_t> computeSmallBoundedTripCount(const llvm::Loop *L) {
   using namespace llvm;
@@ -67,12 +171,22 @@ inline std::optional<uint64_t> computeSmallBoundedTripCount(const llvm::Loop *L)
     if (L->contains(ExitSucc))
       return std::nullopt;
 
-    auto *Cond = dyn_cast<ICmpInst>(Br->getCondition());
+    Value *CondVal = Br->getCondition();
+    for (unsigned Hops = 0; Hops != 4; ++Hops) {
+      auto *BO = dyn_cast<BinaryOperator>(CondVal);
+      if (!BO || (BO->getOpcode() != Instruction::And &&
+                  BO->getOpcode() != Instruction::Or) ||
+          BO->getMetadata("lyra.opaque_synthetic") == nullptr)
+        break;
+      CondVal = BO->getOperand(0);
+    }
+    auto *Cond = dyn_cast<ICmpInst>(CondVal);
     if (!Cond)
       return std::nullopt;
     ICmpInst::Predicate Pred = Cond->getPredicate();
     Value *IVVal = nullptr;
     const ConstantInt *BoundCI = nullptr;
+    const Value *BoundVal = nullptr;
     if (auto *C1 = dyn_cast<ConstantInt>(Cond->getOperand(1))) {
       IVVal = Cond->getOperand(0);
       BoundCI = C1;
@@ -80,10 +194,28 @@ inline std::optional<uint64_t> computeSmallBoundedTripCount(const llvm::Loop *L)
       Pred = Cond->getSwappedPredicate();
       IVVal = Cond->getOperand(1);
       BoundCI = C0;
+    } else if (L->isLoopInvariant(Cond->getOperand(1)) &&
+               !L->isLoopInvariant(Cond->getOperand(0))) {
+      IVVal = Cond->getOperand(0);
+      BoundVal = Cond->getOperand(1);
+    } else if (L->isLoopInvariant(Cond->getOperand(0)) &&
+               !L->isLoopInvariant(Cond->getOperand(1))) {
+      Pred = Cond->getSwappedPredicate();
+      IVVal = Cond->getOperand(1);
+      BoundVal = Cond->getOperand(0);
     } else {
       return std::nullopt;
     }
-    if (!IVVal->getType()->isIntegerTy() || BoundCI->getBitWidth() > 64)
+    if (!IVVal->getType()->isIntegerTy())
+      return std::nullopt;
+    unsigned IVBits = IVVal->getType()->getIntegerBitWidth();
+    if (IVBits == 0 || IVBits > 64)
+      return std::nullopt;
+    if (BoundCI && BoundCI->getBitWidth() != IVBits)
+      return std::nullopt;
+    if (BoundVal &&
+        (!BoundVal->getType()->isIntegerTy() ||
+         BoundVal->getType()->getIntegerBitWidth() != IVBits))
       return std::nullopt;
 
     auto ExtractStep = [&](const Value *V, const PHINode *&OutPhi,
@@ -140,7 +272,7 @@ inline std::optional<uint64_t> computeSmallBoundedTripCount(const llvm::Loop *L)
       return std::nullopt;
     }
 
-    if (StepAP.isZero() || StepAP.getBitWidth() != BoundCI->getBitWidth())
+    if (StepAP.isZero() || StepAP.getBitWidth() != IVBits)
       return std::nullopt;
 
     SmallVector<APInt, 4> InitVals;
@@ -154,7 +286,7 @@ inline std::optional<uint64_t> computeSmallBoundedTripCount(const llvm::Loop *L)
         continue;
       }
       auto *InitCI = dyn_cast<ConstantInt>(IVPhi->getIncomingValue(I));
-      if (!InitCI || InitCI->getBitWidth() != BoundCI->getBitWidth())
+      if (!InitCI || InitCI->getBitWidth() != IVBits)
         return std::nullopt;
       if (InitVals.size() >= 4)
         return std::nullopt;
@@ -162,6 +294,63 @@ inline std::optional<uint64_t> computeSmallBoundedTripCount(const llvm::Loop *L)
     }
     if (!SawLatchEdge || InitVals.empty())
       return std::nullopt;
+
+    if (!BoundCI) {
+      // Bit-masked / loop-invariant upper-bounded trip count for 0-based +1 IV.
+      if (IVBits < 2 || !StepAP.isOne())
+        return std::nullopt;
+      for (const APInt &InitAP : InitVals) {
+        if (!InitAP.isZero())
+          return std::nullopt;
+      }
+      auto MaxBound = computeLoopInvariantUpperBound(BoundVal, L);
+      if (!MaxBound || *MaxBound > kMaxSmallLoopTrips)
+        return std::nullopt;
+      uint64_t MaxTrips = 0;
+      if (HeaderExit) {
+        if (CompareNext)
+          return std::nullopt;
+        if (Pred == ICmpInst::ICMP_ULT && TrueContinues)
+          MaxTrips = *MaxBound;
+        else if (Pred == ICmpInst::ICMP_ULE && TrueContinues)
+          MaxTrips = *MaxBound + 1u;
+        else if (Pred == ICmpInst::ICMP_UGE && !TrueContinues)
+          MaxTrips = *MaxBound;
+        else if (Pred == ICmpInst::ICMP_UGT && !TrueContinues)
+          MaxTrips = *MaxBound + 1u;
+        else
+          return std::nullopt;
+      } else if (!CompareNext) {
+        // Latch compares current IV (0, 1, ...) against BoundVal:
+        // exits on IV == BoundVal (at most MaxBound + 1 executions, even if BoundVal == 0).
+        if ((Pred == ICmpInst::ICMP_EQ && !TrueContinues) ||
+            (Pred == ICmpInst::ICMP_NE && TrueContinues) ||
+            (Pred == ICmpInst::ICMP_ULT && TrueContinues) ||
+            (Pred == ICmpInst::ICMP_UGE && !TrueContinues))
+          MaxTrips = *MaxBound + 1u;
+        else
+          return std::nullopt;
+      } else {
+        // Latch compares Next = IV + 1 against BoundVal:
+        // ULT/ULE/UGE/UGT are safe against BoundVal == 0 wrap-around;
+        // EQ/NE is also safe when BoundVal is provably >= 1.
+        if ((Pred == ICmpInst::ICMP_ULT && TrueContinues) ||
+            (Pred == ICmpInst::ICMP_UGE && !TrueContinues))
+          MaxTrips = std::max<uint64_t>(1u, *MaxBound);
+        else if ((Pred == ICmpInst::ICMP_ULE && TrueContinues) ||
+                 (Pred == ICmpInst::ICMP_UGT && !TrueContinues))
+          MaxTrips = *MaxBound + 1u;
+        else if (((Pred == ICmpInst::ICMP_EQ && !TrueContinues) ||
+                  (Pred == ICmpInst::ICMP_NE && TrueContinues)) &&
+                 isProvablyNonZeroLoopInvariant(BoundVal, L))
+          MaxTrips = *MaxBound;
+        else
+          return std::nullopt;
+      }
+      if (MaxTrips <= kMaxSmallLoopTrips)
+        return MaxTrips;
+      return std::nullopt;
+    }
 
     const APInt &BoundAP = BoundCI->getValue();
     uint64_t MaxTrips = 0;
@@ -229,7 +418,7 @@ inline void collectFunctionHotLoopBlocks(
     llvm::Function &F,
     llvm::SmallVectorImpl<llvm::BasicBlock *> &Out) {
   if (F.isDeclaration() || F.hasFnAttribute("lyra.flatten.acyclic") ||
-      F.hasFnAttribute("lyra.vm"))
+      F.hasFnAttribute("lyra.flatten.cold") || F.hasFnAttribute("lyra.vm"))
     return;
   llvm::DominatorTree DT(F);
   llvm::LoopInfo LI(DT);
@@ -729,6 +918,7 @@ inline void collectHotLoopCallees(
     // virtualization; genuine pre-VM source hot-loop callees are snapshotted
     // via `lyra.hot_loop_callee` / `lyra.pf.hot_callee` before virtualization.
     if (Caller.hasFnAttribute("lyra.flatten.acyclic") ||
+        Caller.hasFnAttribute("lyra.flatten.cold") ||
         Caller.hasFnAttribute("lyra.vm"))
       continue;
     llvm::DominatorTree DT(Caller);
@@ -794,6 +984,7 @@ inline void collectPointFunctionHotCallees(
     auto &Edges = Adj[&Caller];
     llvm::SmallPtrSet<const llvm::Function *, 8> SeenEdge;
     bool CheckLoops = !Caller.hasFnAttribute("lyra.flatten.acyclic") &&
+                      !Caller.hasFnAttribute("lyra.flatten.cold") &&
                       !Caller.hasFnAttribute("lyra.vm");
     std::optional<llvm::DominatorTree> DT;
     std::optional<llvm::LoopInfo> LI;

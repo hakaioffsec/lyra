@@ -56,6 +56,8 @@ unsafe extern "C" {
         seed: u64,
         keyed: bool,
         distributed: bool,
+        defined_vals: *const LLVMValueRef,
+        num_defined_vals: usize,
         stats: *mut FlattenStats,
     ) -> i32;
 }
@@ -199,6 +201,11 @@ fn transform_with_all_options(
         } else if total.functions == MAX_FUNCTIONS {
             Some("module_budget")
         } else {
+            let defined_refs: Vec<LLVMValueRef> =
+                super::mba::compute_defined_ints_for_fn(&function)
+                    .into_iter()
+                    .map(|v| v.as_value_ref())
+                    .collect();
             let mut stats = FlattenStats::default();
             // No instruction/block wrappers survive native SSA/CFG mutation.
             let status = unsafe {
@@ -207,6 +214,8 @@ fn transform_with_all_options(
                     rng.random(),
                     keyed,
                     distributed,
+                    defined_refs.as_ptr(),
+                    defined_refs.len(),
                     &mut stats,
                 )
             };
@@ -1981,5 +1990,93 @@ exit:
                 );
             }
         }
+    }
+
+    #[test]
+    fn target_l_cff_preserves_noundef_on_defined_spills_and_omits_unproven() {
+        let ir = "\
+            define i64 @defined_bounded_loop(i64 noundef %x, i64 noundef %steps) {\n\
+            entry:\n\
+              %m = and i64 %steps, 7\n\
+              %lim = add nuw nsw i64 %m, 2\n\
+              br label %loop\n\
+            loop:\n\
+              %i = phi i64 [ 0, %entry ], [ %next, %latch ]\n\
+              %s = phi i64 [ %x, %entry ], [ %s2, %latch ]\n\
+              %odd = and i64 %s, 1\n\
+              %c = icmp eq i64 %odd, 0\n\
+              br i1 %c, label %even, label %odd_b\n\
+            even:\n\
+              %se = mul i64 %s, 6364136223846793005\n\
+              br label %latch\n\
+            odd_b:\n\
+              %so = xor i64 %s, 2685821657736338717\n\
+              br label %latch\n\
+            latch:\n\
+              %s2 = phi i64 [ %se, %even ], [ %so, %odd_b ]\n\
+              %next = add nuw nsw i64 %i, 1\n\
+              %done = icmp eq i64 %next, %lim\n\
+              br i1 %done, label %exit, label %loop\n\
+            exit:\n\
+              ret i64 %s2\n\
+            }\n\
+            define i64 @unproven_arg_branch(i64 %x, i64 noundef %sel) {\n\
+            entry:\n\
+              %c = icmp eq i64 %sel, 0\n\
+              br i1 %c, label %b1, label %b2\n\
+            b1:\n\
+              %u1 = xor i64 %x, 12345\n\
+              br label %join\n\
+            b2:\n\
+              %u2 = add i64 %x, 67890\n\
+              br label %join\n\
+            join:\n\
+              %r = phi i64 [ %u1, %b1 ], [ %u2, %b2 ]\n\
+              ret i64 %r\n\
+            }\n";
+        let context = Context::create();
+        let mut module = parse(&context, ir);
+        util::set_native_test_target(&module);
+        let stats = transform(&mut module, &mut StdRng::seed_from_u64(42), None).unwrap();
+        assert_eq!(stats.functions, 2);
+        module.verify().unwrap();
+
+        let noundef_md = context.get_kind_id("noundef");
+        let f_def = module.get_function("defined_bounded_loop").unwrap();
+        assert!(
+            f_def
+                .get_string_attribute(
+                    inkwell::attributes::AttributeLoc::Function,
+                    "lyra.flatten.cold"
+                )
+                .is_some(),
+            "small-bounded flattened loop should carry lyra.flatten.cold"
+        );
+        let def_noundef_loads = f_def
+            .get_basic_block_iter()
+            .flat_map(|bb| bb.get_instructions())
+            .filter(|i| {
+                i.get_opcode() == inkwell::values::InstructionOpcode::Load
+                    && i.get_metadata(noundef_md).is_some()
+            })
+            .count();
+        assert!(
+            def_noundef_loads > 0,
+            "defined_bounded_loop spill reloads should preserve !noundef"
+        );
+
+        let f_unp = module.get_function("unproven_arg_branch").unwrap();
+        let unp_noundef_loads = f_unp
+            .get_basic_block_iter()
+            .flat_map(|bb| bb.get_instructions())
+            .filter(|i| {
+                i.get_opcode() == inkwell::values::InstructionOpcode::Load
+                    && i.get_metadata(noundef_md).is_some()
+            })
+            .count();
+        assert_eq!(
+            unp_noundef_loads, 0,
+            "unproven_arg_branch must not attach !noundef to unproven spill reloads"
+        );
     }
 }

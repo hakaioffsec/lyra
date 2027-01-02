@@ -16,6 +16,7 @@ FORBIDDEN_TOKENS = (
     "lyra_decrypt_strings_stub",
     "lyra_ib_tbl",
     "lyra_ic_table",
+    "lyra_ic_keys",
     "lyra_str_state",
     "lyra.merged",
     "helper_mix_a",
