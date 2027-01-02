@@ -7477,6 +7477,20 @@ struct VmHelperParams {
   unsigned DomFeistelR1_64[kVmCInitVariants] = {11u, 13u, 17u, 19u};
   unsigned DomFeistelR2_64[kVmCInitVariants] = {13u, 17u, 19u, 23u};
 
+  // Target O: Per-record/per-field 22-bit operand integrity MAC parameters
+  // packed into bits 10..31 of non-domain bytecode register-slot words.
+  uint32_t OpTagFieldMul = 1u;
+  uint32_t OpTagIdxMul = 1u;
+  uint32_t OpTagMixMul = 1u;
+  uint32_t OpTagErrMul = 1u;
+  unsigned OpTagShift = 13u;
+
+  // Target O v3: Per-module seeded PreRot shift offsets replacing the fixed
+  // `shr ..., 5` in `emitVmDomInnerParams`/`emitVmDomSlotParams` so trace
+  // extractors cannot grep a constant PreRot shift across builds.
+  unsigned DomPreRotSh32 = 7u;
+  unsigned DomPreRotSh64 = 11u;
+
   static uint64_t maskBits(unsigned Bits) {
     return Bits >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << Bits) - 1);
   }
@@ -7935,7 +7949,46 @@ static VmHelperParams deriveVmHelperParams(Module &M, uint64_t PassSeed) {
     P.DomFeistelR1_64[V] = kDomFR64[F1_64];
     P.DomFeistelR2_64[V] = kDomFR64[F2_64];
   }
+  static constexpr unsigned kDomPreRotSh32[8] = {3u, 4u, 6u, 7u,
+                                                 9u, 10u, 11u, 13u};
+  static constexpr unsigned kDomPreRotSh64[8] = {5u, 7u, 9u, 11u,
+                                                 13u, 17u, 19u, 23u};
+  P.DomPreRotSh32 = kDomPreRotSh32[nextRandom(RDomS) % 8u];
+  P.DomPreRotSh64 = kDomPreRotSh64[nextRandom(RDomS) % 8u];
+  uint64_t OpTagS = S ^ UINT64_C(0x54414732324d4143);
+  P.OpTagFieldMul = static_cast<uint32_t>(genNonTrivialOdd64(OpTagS));
+  P.OpTagIdxMul = static_cast<uint32_t>(genNonTrivialOdd64(OpTagS));
+  P.OpTagMixMul = static_cast<uint32_t>(genNonTrivialOdd64(OpTagS));
+  P.OpTagErrMul = static_cast<uint32_t>(genNonTrivialOdd64(OpTagS));
+  P.OpTagShift = 11u + static_cast<unsigned>(nextRandom(OpTagS) % 7u);
   return P;
+}
+
+static uint32_t computeVmOperandTag22Host(uint32_t KeyPc, uint32_t FieldIdx,
+                                          uint32_t CleanIdx, uint32_t BaseKey,
+                                          const VmHelperParams &HP) {
+  uint32_t M0 = static_cast<uint32_t>(
+      (KeyPc ^ (FieldIdx * HP.OpTagFieldMul)) + (CleanIdx * HP.OpTagIdxMul));
+  uint32_t M1 = static_cast<uint32_t>((M0 ^ BaseKey) * HP.OpTagMixMul);
+  return (M1 ^ (M1 >> HP.OpTagShift)) >> 10u;
+}
+
+static Value *emitVmOperandTag22(IRBuilder<> &B, Value *KeyPc, Value *FieldIdx,
+                                 Value *CleanIdx, Value *BaseKey,
+                                 const VmHelperParams &HP, const char *Pfx) {
+  std::string P(Pfx);
+  Value *FProd =
+      B.CreateMul(FieldIdx, B.getInt32(HP.OpTagFieldMul), P + ".ot.fm");
+  Value *IProd =
+      B.CreateMul(CleanIdx, B.getInt32(HP.OpTagIdxMul), P + ".ot.im");
+  Value *M0 =
+      B.CreateAdd(B.CreateXor(KeyPc, FProd, P + ".ot.kx"), IProd, P + ".ot.m0");
+  Value *M1 = B.CreateMul(B.CreateXor(M0, BaseKey, P + ".ot.bx"),
+                          B.getInt32(HP.OpTagMixMul), P + ".ot.m1");
+  Value *Aval =
+      B.CreateXor(M1, B.CreateLShr(M1, B.getInt32(HP.OpTagShift), P + ".ot.sh"),
+                  P + ".ot.av");
+  return B.CreateLShr(Aval, B.getInt32(10u), P + ".ot.t22");
 }
 
 static Value *emitDynamicOddInv(IRBuilder<> &B, Value *OddS, unsigned W,
@@ -8347,7 +8400,10 @@ static Value *emitVmDomSlotK(IRBuilder<> &B, unsigned Bits, Value *SM,
   uint64_t SiteQ2 = (MulFull - SiteQ1) & Mask;
   uint64_t SiteA =
       (Mix64(MixSeed ^ UINT64_C(0xbf58476d1ce4e5b9)) | UINT64_C(1)) & Mask;
-  uint64_t SiteB = (XorFull ^ SiteA) & Mask;
+  uint64_t SiteBFull = (XorFull ^ SiteA) & Mask;
+  uint64_t SiteB1 =
+      (Mix64(MixSeed ^ UINT64_C(0x94d049bb133111eb)) | UINT64_C(1)) & Mask;
+  uint64_t SiteB2 = (SiteBFull ^ SiteB1) & Mask;
   auto Bar = [&](Value *V, const char *Sfx) -> Value * {
     if (!CanBarrier)
       return V;
@@ -8370,7 +8426,7 @@ static Value *emitVmDomSlotK(IRBuilder<> &B, unsigned Bits, Value *SM,
       Bar(B.CreateXor(SlotProd, ConstantInt::get(MTy, SiteA),
                       std::string(Pfx) + ".sa"),
           ".sab"),
-      ConstantInt::get(MTy, SiteB), std::string(Pfx) + ".ss");
+      ConstantInt::get(MTy, SiteB1), std::string(Pfx) + ".ss");
   Value *DynMulQ =
       PreDynMulQ ? PreDynMulQ
                  : B.CreateOr(BaseW, ConstantInt::get(MTy, 1),
@@ -8382,23 +8438,47 @@ static Value *emitVmDomSlotK(IRBuilder<> &B, unsigned Bits, Value *SM,
   Value *SlotConstK = B.CreateAdd(
       B.CreateMul(CleanIdxW, DynMulQ, std::string(Pfx) + ".ckm"), SaltW,
       std::string(Pfx) + ".cka");
-  Value *SlotK = B.CreateXor(
-      B.CreateXor(
-          B.CreateXor(B.CreateMul(SM, DynMulA, std::string(Pfx) + ".km"),
-                      GuardW, std::string(Pfx) + ".sk0"),
-          SlotConstK, std::string(Pfx) + ".sk1"),
-      SlotStatic, std::string(Pfx) + ".sk");
+  Value *SMTerm = B.CreateMul(SM, DynMulA, std::string(Pfx) + ".km");
+  Value *GuardTerm = Bar(
+      B.CreateXor(GuardW, ConstantInt::get(MTy, SiteB2),
+                  std::string(Pfx) + ".sb2"),
+      ".sb2b");
+  SmallVector<Value *, 5> Terms{SMTerm, GuardTerm, SlotConstK, SlotStatic};
   if (EpochKey64) {
     unsigned EpSh = Bits > 32 ? HP.DomSlotSh64 : HP.DomSlotSh32;
     Value *EpW = Bits == 64
                      ? EpochKey64
                      : B.CreateTrunc(EpochKey64, MTy, std::string(Pfx) + ".epw");
+    // Target O v4: Split `EpW >> EpSh` into two per-site barriered shifts
+    // `(EpShA, EpShB)` so zero module-wide `shr reg, HP.DomSlotSh` signature
+    // appears across read/write sites.
+    unsigned EpShA =
+        2u + static_cast<unsigned>(
+                 Mix64(MixSeed ^ UINT64_C(0x51a7f3c92b4d6e01)) % (EpSh - 3u));
+    unsigned EpShB = EpSh - EpShA;
+    Value *EpShr =
+        CanBarrier
+            ? B.CreateLShr(
+                  Bar(B.CreateLShr(EpW, ConstantInt::get(MTy, EpShA),
+                                   std::string(Pfx) + ".epsa"),
+                      ".epsab"),
+                  ConstantInt::get(MTy, EpShB), std::string(Pfx) + ".eps")
+            : B.CreateLShr(EpW, ConstantInt::get(MTy, EpSh),
+                           std::string(Pfx) + ".eps");
     Value *EpMix = B.CreateXor(
-        B.CreateMul(EpW, DynMulQ, std::string(Pfx) + ".epm"),
-        B.CreateLShr(EpW, ConstantInt::get(MTy, EpSh),
-                     std::string(Pfx) + ".eps"),
+        B.CreateMul(EpW, DynMulQ, std::string(Pfx) + ".epm"), EpShr,
         std::string(Pfx) + ".epx");
-    SlotK = B.CreateXor(SlotK, EpMix, std::string(Pfx) + ".ske");
+    Terms.push_back(EpMix);
+  }
+  uint64_t PermS = Mix64(MixSeed ^ UINT64_C(0x7065726d786f7231));
+  for (size_t I = Terms.size(); I > 1; --I) {
+    PermS = Mix64(PermS);
+    std::swap(Terms[I - 1], Terms[static_cast<size_t>(PermS % I)]);
+  }
+  Value *SlotK = Terms[0];
+  for (size_t I = 1; I < Terms.size(); ++I) {
+    SlotK = B.CreateXor(SlotK, Terms[I],
+                        std::string(Pfx) + ".sk" + std::to_string(I));
   }
   return SlotK;
 }
@@ -8462,7 +8542,9 @@ static VmDomOuterParams emitVmDomOuterParams(IRBuilder<> &B, unsigned Bits,
 static VmDomSlotParams emitVmDomInnerParams(
     IRBuilder<> &B, unsigned Bits, Value *Index32, Value *Epoch, Value *Base32,
     Value *BaseW, Value *SaltW, Value *GuardW, Value *DynMulK, Value *DynMulA,
-    Value *DynMulQ, const VmHelperParams &HP, const char *Pfx) {
+    Value *DynMulQ, const VmHelperParams &HP, const char *Pfx,
+    Value *Key22Override = nullptr, uint64_t SiteTag = 0,
+    bool CanBarrier = false) {
   LLVMContext &C = B.getContext();
   IntegerType *I32 = Type::getInt32Ty(C);
   IntegerType *MTy = Type::getIntNTy(C, Bits);
@@ -8472,26 +8554,61 @@ static VmDomSlotParams emitVmDomInnerParams(
   };
   Value *CleanIdx32 = B.CreateAnd(Index32, ConstantInt::get(I32, 0x3ffu),
                                   std::string(Pfx) + ".ci");
+  Value *Key22_32 =
+      Key22Override
+          ? Key22Override
+          : B.CreateLShr(Index32, ConstantInt::get(I32, 10u),
+                         std::string(Pfx) + ".vk");
+  Value *FullIdx32 =
+      Key22Override
+          ? B.CreateOr(B.CreateShl(Key22_32, ConstantInt::get(I32, 10u),
+                                   std::string(Pfx) + ".fks"),
+                       CleanIdx32, std::string(Pfx) + ".fi")
+          : Index32;
   Value *Epoch32 =
       Epoch->getType() == I32
           ? Epoch
           : B.CreateTrunc(Epoch, I32, std::string(Pfx) + ".ep32");
   Value *EpochW = TruncW(Epoch, ".epw");
   Value *Lane32 = B.CreateAnd(
-      B.CreateXor(B.CreateXor(CleanIdx32, Base32, std::string(Pfx) + ".lx"),
-                  Epoch32, std::string(Pfx) + ".lxe"),
+      B.CreateXor(
+          B.CreateXor(B.CreateXor(CleanIdx32, Key22_32,
+                                  std::string(Pfx) + ".lxk"),
+                      Base32, std::string(Pfx) + ".lx"),
+          Epoch32, std::string(Pfx) + ".lxe"),
       ConstantInt::get(I32, 3u), std::string(Pfx) + ".ln");
-  Value *IdxW =
-      Wide ? B.CreateZExt(CleanIdx32, MTy, std::string(Pfx) + ".iw") : CleanIdx32;
+  Value *InnerIdxW =
+      Wide ? B.CreateZExt(FullIdx32, MTy, std::string(Pfx) + ".fiw")
+           : FullIdx32;
   Value *EpochMix = B.CreateMul(EpochW, DynMulA, std::string(Pfx) + ".epm");
   Value *S0 = B.CreateXor(
-      B.CreateXor(B.CreateMul(IdxW, DynMulK, std::string(Pfx) + ".s0m"), BaseW,
-                  std::string(Pfx) + ".s0"),
+      B.CreateXor(B.CreateMul(InnerIdxW, DynMulK, std::string(Pfx) + ".s0m"),
+                  BaseW, std::string(Pfx) + ".s0"),
       EpochMix, std::string(Pfx) + ".s0e");
   unsigned SlotSh = Wide ? HP.DomSlotSh64 : HP.DomSlotSh32;
-  Value *SM = B.CreateXor(
-      S0, B.CreateLShr(S0, ConstantInt::get(MTy, SlotSh), std::string(Pfx) + ".sr"),
-      std::string(Pfx) + ".sm");
+  Value *S0Shr = nullptr;
+  if (SiteTag != 0u && CanBarrier) {
+    unsigned ShA =
+        2u + static_cast<unsigned>(
+                 ((SiteTag ^ UINT64_C(0x9e3779b97f4a7c15)) *
+                  UINT64_C(0xbf58476d1ce4e5b9)) %
+                 (SlotSh - 3u));
+    unsigned ShB = SlotSh - ShA;
+    Value *Part = B.CreateLShr(S0, ConstantInt::get(MTy, ShA),
+                               std::string(Pfx) + ".sra");
+    FunctionType *FT = FunctionType::get(MTy, {MTy}, false);
+    InlineAsm *IA = InlineAsm::get(FT, "", "=r,0", false);
+    CallInst *BarP = B.CreateCall(FT, IA, {Part}, std::string(Pfx) + ".srab");
+    BarP->setDoesNotAccessMemory();
+    BarP->setDoesNotThrow();
+    BarP->addFnAttr(Attribute::WillReturn);
+    S0Shr = B.CreateLShr(BarP, ConstantInt::get(MTy, ShB),
+                         std::string(Pfx) + ".sr");
+  } else {
+    S0Shr = B.CreateLShr(S0, ConstantInt::get(MTy, SlotSh),
+                         std::string(Pfx) + ".sr");
+  }
+  Value *SM = B.CreateXor(S0, S0Shr, std::string(Pfx) + ".sm");
   Value *SlotA = B.CreateAdd(
       B.CreateMul(B.CreateXor(SM, SaltW, std::string(Pfx) + ".ax"), DynMulQ,
                   std::string(Pfx) + ".am"),
@@ -8500,13 +8617,14 @@ static VmDomSlotParams emitVmDomInnerParams(
       B.CreateMul(B.CreateXor(SM, GuardW, std::string(Pfx) + ".q1x"), DynMulA,
                   std::string(Pfx) + ".q1m"),
       ConstantInt::get(MTy, 1), std::string(Pfx) + ".sq1");
+  unsigned PreRotSh = Wide ? HP.DomPreRotSh64 : HP.DomPreRotSh32;
   Value *PreRot = B.CreateOr(
       B.CreateAnd(B.CreateLShr(B.CreateXor(SM, GuardW, std::string(Pfx) + ".prx"),
-                               ConstantInt::get(MTy, 5),
+                               ConstantInt::get(MTy, PreRotSh),
                                std::string(Pfx) + ".prs"),
                   ConstantInt::get(MTy, Bits - 1u), std::string(Pfx) + ".prm"),
       ConstantInt::get(MTy, 1u), std::string(Pfx) + ".prot");
-  return {SM, IdxW, GuardW, BaseW, SaltW, SlotA, SlotQ1, nullptr, nullptr,
+  return {SM, InnerIdxW, GuardW, BaseW, SaltW, SlotA, SlotQ1, nullptr, nullptr,
           PreRot, Lane32};
 }
 
@@ -8515,7 +8633,8 @@ static VmDomSlotParams emitVmDomSlotParams(IRBuilder<> &B, unsigned Bits,
                                            Value *DomBase64, Value *DomSalt64,
                                            Value *DomGuard64,
                                            const VmHelperParams &HP,
-                                           const char *Pfx) {
+                                           const char *Pfx,
+                                           Value *Key22Override = nullptr) {
   LLVMContext &C = B.getContext();
   IntegerType *I32 = Type::getInt32Ty(C);
   IntegerType *MTy = Type::getIntNTy(C, Bits);
@@ -8525,21 +8644,23 @@ static VmDomSlotParams emitVmDomSlotParams(IRBuilder<> &B, unsigned Bits,
   };
   Value *CleanIdx32 = B.CreateAnd(Index32, ConstantInt::get(I32, 0x3ffu),
                                   std::string(Pfx) + ".ci");
+  Value *Key22_32 =
+      Key22Override
+          ? Key22Override
+          : B.CreateLShr(Index32, ConstantInt::get(I32, 10u),
+                         std::string(Pfx) + ".vk");
+  Value *FullIdx32 =
+      Key22Override
+          ? B.CreateOr(B.CreateShl(Key22_32, ConstantInt::get(I32, 10u),
+                                   std::string(Pfx) + ".fks"),
+                       CleanIdx32, std::string(Pfx) + ".fi")
+          : Index32;
   Value *Epoch32 =
       Epoch->getType() == I32
           ? Epoch
           : B.CreateTrunc(Epoch, I32, std::string(Pfx) + ".ep32");
   Value *EpochW = TruncW(Epoch, ".epw");
   Value *Base32 = B.CreateTrunc(DomBase64, I32, std::string(Pfx) + ".b32");
-  // Couple lane selection, odd pre-rotation, and all nonlinear slot parameters
-  // directly to the per-write value-coupled BNT epoch using invocation-dynamic
-  // odd multipliers from vm.domctx (zero shared immediate constants in .text).
-  Value *Lane32 = B.CreateAnd(
-      B.CreateXor(B.CreateXor(CleanIdx32, Base32, std::string(Pfx) + ".lx"),
-                  Epoch32, std::string(Pfx) + ".lxe"),
-      ConstantInt::get(I32, 3u), std::string(Pfx) + ".ln");
-  Value *IdxW =
-      Wide ? B.CreateZExt(CleanIdx32, MTy, std::string(Pfx) + ".iw") : CleanIdx32;
   Value *BaseW = TruncW(DomBase64, ".bw");
   Value *SaltW = TruncW(DomSalt64, ".sw");
   Value *GuardW = TruncW(DomGuard64, ".gw");
@@ -8550,11 +8671,50 @@ static VmDomSlotParams emitVmDomSlotParams(IRBuilder<> &B, unsigned Bits,
   Value *DynMulQ = B.CreateOr(BaseW, ConstantInt::get(MTy, 1),
                               std::string(Pfx) + ".dmq");
   Value *EpochMix = B.CreateMul(EpochW, DynMulA, std::string(Pfx) + ".epm");
-  Value *S0 = B.CreateXor(
-      B.CreateXor(B.CreateMul(IdxW, DynMulK, std::string(Pfx) + ".s0m"), BaseW,
-                  std::string(Pfx) + ".s0"),
-      EpochMix, std::string(Pfx) + ".s0e");
   unsigned SlotSh = Wide ? HP.DomSlotSh64 : HP.DomSlotSh32;
+  // Outer half (SlotQ2, Rot): depends STRICTLY on CleanIdx32 so shared
+  // `@__lyra_vm_read_{32,64}` and `@__lyra_vm_write_{32,64}` match bit-for-bit
+  // via `emitVmDomOuterParams` without ever observing per-register Key22.
+  Value *OuterIdxW =
+      Wide ? B.CreateZExt(CleanIdx32, MTy, std::string(Pfx) + ".oiw")
+           : CleanIdx32;
+  Value *OuterS0 = B.CreateXor(
+      B.CreateXor(B.CreateMul(OuterIdxW, DynMulK, std::string(Pfx) + ".os0m"),
+                  BaseW, std::string(Pfx) + ".os0"),
+      EpochMix, std::string(Pfx) + ".os0e");
+  Value *OuterSM = B.CreateXor(
+      OuterS0,
+      B.CreateLShr(OuterS0, ConstantInt::get(MTy, SlotSh),
+                   std::string(Pfx) + ".osr"),
+      std::string(Pfx) + ".osm");
+  Value *SlotQ2 = B.CreateOr(
+      B.CreateMul(B.CreateXor(OuterSM, BaseW, std::string(Pfx) + ".q2x"),
+                  DynMulK, std::string(Pfx) + ".q2m"),
+      ConstantInt::get(MTy, 1), std::string(Pfx) + ".sq2");
+  unsigned BaseRot = Wide ? HP.DomRot64 : HP.DomRot32;
+  Value *RotOff =
+      B.CreateAnd(B.CreateXor(OuterSM, SaltW, std::string(Pfx) + ".rx"),
+                  ConstantInt::get(MTy, 3u), std::string(Pfx) + ".ro");
+  Value *Rot = B.CreateAdd(ConstantInt::get(MTy, BaseRot), RotOff,
+                           std::string(Pfx) + ".rot");
+  // Inner half (Lane32, SM, InnerIdxW, SlotA, SlotQ1, PreRot, SlotK):
+  // couples the 22-bit per-virtual-register secret Key22 directly into lane
+  // selection, Feistel keys, odd pre-rotation, and slot mask so replaying a
+  // ReadAff gadget across clean physical indices yields cryptographic garbage.
+  Value *Lane32 = B.CreateAnd(
+      B.CreateXor(
+          B.CreateXor(B.CreateXor(CleanIdx32, Key22_32,
+                                  std::string(Pfx) + ".lxk"),
+                      Base32, std::string(Pfx) + ".lx"),
+          Epoch32, std::string(Pfx) + ".lxe"),
+      ConstantInt::get(I32, 3u), std::string(Pfx) + ".ln");
+  Value *InnerIdxW =
+      Wide ? B.CreateZExt(FullIdx32, MTy, std::string(Pfx) + ".fiw")
+           : FullIdx32;
+  Value *S0 = B.CreateXor(
+      B.CreateXor(B.CreateMul(InnerIdxW, DynMulK, std::string(Pfx) + ".s0m"),
+                  BaseW, std::string(Pfx) + ".s0"),
+      EpochMix, std::string(Pfx) + ".s0e");
   Value *SM = B.CreateXor(
       S0, B.CreateLShr(S0, ConstantInt::get(MTy, SlotSh), std::string(Pfx) + ".sr"),
       std::string(Pfx) + ".sm");
@@ -8566,26 +8726,15 @@ static VmDomSlotParams emitVmDomSlotParams(IRBuilder<> &B, unsigned Bits,
       B.CreateMul(B.CreateXor(SM, GuardW, std::string(Pfx) + ".q1x"), DynMulA,
                   std::string(Pfx) + ".q1m"),
       ConstantInt::get(MTy, 1), std::string(Pfx) + ".sq1");
-  Value *SlotQ2 = B.CreateOr(
-      B.CreateMul(B.CreateXor(SM, BaseW, std::string(Pfx) + ".q2x"), DynMulK,
-                  std::string(Pfx) + ".q2m"),
-      ConstantInt::get(MTy, 1), std::string(Pfx) + ".sq2");
-  unsigned BaseRot = Wide ? HP.DomRot64 : HP.DomRot32;
-  Value *RotOff =
-      B.CreateAnd(B.CreateXor(SM, SaltW, std::string(Pfx) + ".rx"),
-                  ConstantInt::get(MTy, 3u), std::string(Pfx) + ".ro");
-  Value *Rot = B.CreateAdd(ConstantInt::get(MTy, BaseRot), RotOff,
-                           std::string(Pfx) + ".rot");
-  // Per-write BNT-coupled odd pre-rotation (1..Bits-1, never 0): wraps
-  // T = rol(x, PreRot) ^ SlotK so 2-PC `T ^ SlotK` hooks never recover x.
+  unsigned PreRotSh = Wide ? HP.DomPreRotSh64 : HP.DomPreRotSh32;
   Value *PreRot = B.CreateOr(
       B.CreateAnd(B.CreateLShr(B.CreateXor(SM, GuardW, std::string(Pfx) + ".prx"),
-                               ConstantInt::get(MTy, 5),
+                               ConstantInt::get(MTy, PreRotSh),
                                std::string(Pfx) + ".prs"),
                   ConstantInt::get(MTy, Bits - 1u), std::string(Pfx) + ".prm"),
       ConstantInt::get(MTy, 1u), std::string(Pfx) + ".prot");
-  return {SM, IdxW, GuardW, BaseW, SaltW, SlotA, SlotQ1, SlotQ2, Rot, PreRot,
-          Lane32};
+  return {SM, InnerIdxW, GuardW, BaseW, SaltW, SlotA, SlotQ1, SlotQ2, Rot,
+          PreRot, Lane32};
 }
 
 // Per-function polymorphic nonlinear Feistel round function F_v(x, k, q)
@@ -9005,19 +9154,20 @@ static void persistVmHelperSeed(Module &M, uint64_t HelperSeed) {
 // duplicated Kogge-Stone networks inside handlers down to a single register call
 // while preserving branchless speed and L1 instruction-cache locality.
 // Argument permutations for the 6 `@__lyra_vm_a2b_{32,64}[_v{1..5}]` helpers:
-// logical slots {0: UIn, 1: WIn, 2: MOutIn, 3: TKey} -> physical arg positions.
-static constexpr unsigned kVmA2BArgPerm[kVmA2BVariants][4] = {
-    {0, 1, 2, 3}, {1, 3, 0, 2}, {2, 0, 3, 1},
-    {3, 2, 1, 0}, {0, 3, 1, 2}, {2, 1, 0, 3},
+// Target O split-prefix carry-only contract: logical slots
+// {0: P2In, 1: G2In, 2: TKey} -> physical arg positions. Callers retain
+// `P0Masked = Barrier((U ^ W) ^ MOut)` locally and execute Kogge-Stone stages
+// 1..2 inline, so `P0`, `U`, `W`, `MOut`, and `U + W` are information-
+// theoretically absent from the helper boundary (~20b i32 / ~40b i64 entropy).
+static constexpr unsigned kVmA2BArgPerm[kVmA2BVariants][3] = {
+    {0, 1, 2}, {1, 2, 0}, {2, 0, 1}, {0, 2, 1}, {1, 0, 2}, {2, 1, 0},
 };
 
-static std::array<Value *, 4> permuteVmA2BArgs(unsigned Variant, Value *UIn,
-                                               Value *WIn, Value *MOutIn,
-                                               Value *TKey) {
-  Value *Logical[4] = {UIn, WIn, MOutIn, TKey};
-  const unsigned (&Perm)[4] = kVmA2BArgPerm[Variant % kVmA2BVariants];
-  return {Logical[Perm[0]], Logical[Perm[1]], Logical[Perm[2]],
-          Logical[Perm[3]]};
+static std::array<Value *, 3> permuteVmA2BArgs(unsigned Variant, Value *P2In,
+                                               Value *G2In, Value *TKey) {
+  Value *Logical[3] = {P2In, G2In, TKey};
+  const unsigned (&Perm)[3] = kVmA2BArgPerm[Variant % kVmA2BVariants];
+  return {Logical[Perm[0]], Logical[Perm[1]], Logical[Perm[2]]};
 }
 
 // Target-aware caller-saved scratch-register scrubber immediately before `ret`
@@ -9144,17 +9294,18 @@ static Function *getOrCreateVmA2BHelper(Module &M, unsigned Bits,
 
   LLVMContext &C = M.getContext();
   IntegerType *ITy = Type::getIntNTy(C, Bits);
-  // 6-variant permuted-arg keyed entry + keyed output transport + ret scratch
-  // scrubber:
+  // 6-variant permuted-arg split-prefix carry-only helper + keyed output
+  // transport + ret scratch scrubber:
   //   - Exceeds x86-64's 4 hardware debug registers (`6 > 4` per width).
-  //   - Logical `{UIn, WIn, MOutIn, TKey}` arrive in per-variant register order.
-  //   - `P0Masked = Barrier(P0 ^ MOut)` is scheduled strictly BEFORE the
-  //     Kogge-Stone carry tree (`vm.a2b.g.ord`) so `MOut` is dead before
-  //     `MaskedOut = P0Masked ^ Carry` exists.
-  //   - Output is transport-keyed by `TKey` and all dead caller-saved scratch
-  //     registers are zeroed immediately before `ret` (`rax ^ rcx` dead).
+  //   - Logical `{P2In, G2In, TKey}` arrive in per-variant register order after
+  //     the caller already ran Kogge-Stone stages 1..2 (`Shift = 1, 2`) and
+  //     retained `P0Masked = (U ^ W) ^ MOut` locally.
+  //   - Helper executes ONLY `Shift = 4, 8, 16[, 32]` across 3 polymorphic
+  //     prefix networks and returns transport-encoded `Carry = G << 1`. Neither
+  //     `U`, `W`, `P0`, `MOut`, nor `U + W` exists inside or at the helper API.
+  (void)CanBarrier;
   FunctionType *FT =
-      FunctionType::get(ITy, {ITy, ITy, ITy, ITy}, /*isVarArg=*/false);
+      FunctionType::get(ITy, {ITy, ITy, ITy}, /*isVarArg=*/false);
   Function *Fn =
       Function::Create(FT, GlobalValue::InternalLinkage, Name, &M);
   Fn->setCallingConv(CallingConv::Fast);
@@ -9166,64 +9317,27 @@ static Function *getOrCreateVmA2BHelper(Module &M, unsigned Bits,
 
   BasicBlock *Entry = BasicBlock::Create(C, "entry", Fn);
   IRBuilder<> B(Entry);
-  const unsigned (&Perm)[4] = kVmA2BArgPerm[Variant];
-  Value *Logical[4] = {};
-  for (unsigned Phys = 0; Phys != 4; ++Phys)
+  const unsigned (&Perm)[3] = kVmA2BArgPerm[Variant];
+  Value *Logical[3] = {};
+  for (unsigned Phys = 0; Phys != 3; ++Phys)
     Logical[Perm[Phys]] = Fn->getArg(Phys);
-  Value *UIn = Logical[0];
-  Value *WIn = Logical[1];
-  Value *MOutIn = Logical[2];
-  Value *TKey = Logical[3];
+  Value *P2In = B.CreateFreeze(Logical[0], "vm.a2b.p2f");
+  Value *G2In = B.CreateFreeze(Logical[1], "vm.a2b.g2f");
+  Value *TKey = Logical[2];
 
-  // K-Blinded Carry-Generate A2B: caller passes UIn = (U + Bias) ^ KMask and
-  // WIn = (W - Bias) ^ KMask. Neither U nor W is EVER recovered inside this
-  // helper (so no two registers satisfy `r1 + r2 == x` at any PC!):
-  //   P0 = UIn ^ WIn == (U + Bias) ^ (W - Bias)
-  //   G0 = (UIn & WIn) ^ (KMask & ~P0) == (U + Bias) & (W - Bias)
-  Value *KMask = B.CreateMul(
-      TKey, ConstantInt::get(ITy, HP.a2bMulA(Variant, Bits)), "vm.a2b.kmk");
-  Value *MOut = B.CreateXor(
-      MOutIn,
-      B.CreateMul(TKey, ConstantInt::get(ITy, HP.a2bMulM(Variant, Bits)),
-                  "vm.a2b.km"),
-      "vm.a2b.mo");
+  Value *PMask = B.CreateMul(
+      TKey, ConstantInt::get(ITy, HP.a2bMulA(Variant, Bits)), "vm.a2b.pmk");
+  Value *GMask = B.CreateMul(
+      TKey, ConstantInt::get(ITy, HP.a2bMulB(Variant, Bits)), "vm.a2b.gmk");
+  Value *P = B.CreateXor(P2In, PMask, "vm.a2b.p2");
+  Value *G = B.CreateXor(G2In, GMask, "vm.a2b.g2");
 
-  Value *UF = B.CreateFreeze(UIn, "vm.a2b.uf");
-  Value *WF = B.CreateFreeze(WIn, "vm.a2b.wf");
-  Value *P0 = B.CreateXor(UF, WF, "vm.a2b.p0");
-  Value *G = B.CreateXor(
-      B.CreateAnd(UF, WF, "vm.a2b.g0a"),
-      B.CreateAnd(KMask, B.CreateNot(P0, "vm.a2b.np0"), "vm.a2b.g0b"),
-      "vm.a2b.g0");
-  // Fold `MOut` into `P0` FIRST and fence `G` after `P0Masked` so `MOut` is
-  // completely dead before the carry-prefix tree computes `Carry`.
-  Value *P0Masked = B.CreateXor(P0, MOut, "vm.a2b.pm");
-  if (CanBarrier) {
-    FunctionType *BarTy = FunctionType::get(ITy, {ITy}, false);
-    InlineAsm *Bar =
-        InlineAsm::get(BarTy, "", "=r,0", /*hasSideEffects=*/false);
-    CallInst *CI = B.CreateCall(BarTy, Bar, {P0Masked}, "vm.a2b.pmb");
-    CI->setDoesNotAccessMemory();
-    CI->setDoesNotThrow();
-    CI->addFnAttr(Attribute::WillReturn);
-    P0Masked = CI;
-
-    FunctionType *OrdTy = FunctionType::get(ITy, {ITy, ITy}, false);
-    InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
-    CallInst *OrdCI = B.CreateCall(OrdTy, OrdAsm, {G, P0Masked}, "vm.a2b.g.ord");
-    OrdCI->setDoesNotAccessMemory();
-    OrdCI->setDoesNotThrow();
-    OrdCI->addFnAttr(Attribute::WillReturn);
-    G = OrdCI;
-  }
-  Value *P = P0;
   unsigned PrefixMode = Variant % 3u;
   if (PrefixMode == 0u) {
-    // Dual Carry-Kill prefix network: NK = ~G, NP = ~P (eliminates `and; lea;
-    // and; or` signature completely via De Morgan kill propagation).
+    // Dual Carry-Kill prefix network: NK = ~G, NP = ~P starting at Shift = 4.
     Value *NK = B.CreateNot(G, "vm.a2b.nk0");
     Value *NP = B.CreateNot(P, "vm.a2b.np1");
-    for (unsigned Shift = 1; Shift < Bits; Shift <<= 1) {
+    for (unsigned Shift = 4; Shift < Bits; Shift <<= 1) {
       Value *SAmt = ConstantInt::get(ITy, Shift);
       Value *LowOnes = ConstantInt::get(ITy, (UINT64_C(1) << Shift) - 1);
       Value *NKSh = B.CreateOr(B.CreateShl(NK, SAmt, "vm.a2b.nks"), LowOnes,
@@ -9237,8 +9351,8 @@ static Function *getOrCreateVmA2BHelper(Module &M, unsigned Bits,
     }
     G = B.CreateNot(NK, "vm.a2b.gnk");
   } else if (PrefixMode == 1u) {
-    // Disjoint-XOR prefix network: G & P == 0 invariant => G | (P & GS) == G ^ (P & GS).
-    for (unsigned Shift = 1; Shift < Bits; Shift <<= 1) {
+    // Disjoint-XOR prefix network starting at Shift = 4 (`G & P == 0` invariant).
+    for (unsigned Shift = 4; Shift < Bits; Shift <<= 1) {
       Value *SAmt = ConstantInt::get(ITy, Shift);
       Value *GS = B.CreateShl(G, SAmt, "vm.a2b.gs");
       G = B.CreateXor(G, B.CreateAnd(P, GS, "vm.a2b.pg"), "vm.a2b.gn");
@@ -9248,8 +9362,8 @@ static Function *getOrCreateVmA2BHelper(Module &M, unsigned Bits,
       }
     }
   } else {
-    // Disjoint-Add prefix network: G & P == 0 invariant => G | (P & GS) == G + (P & GS).
-    for (unsigned Shift = 1; Shift < Bits; Shift <<= 1) {
+    // Disjoint-Add prefix network starting at Shift = 4 (`G & P == 0` invariant).
+    for (unsigned Shift = 4; Shift < Bits; Shift <<= 1) {
       Value *SAmt = ConstantInt::get(ITy, Shift);
       Value *GS = B.CreateShl(G, SAmt, "vm.a2b.gs");
       G = B.CreateAdd(G, B.CreateAnd(P, GS, "vm.a2b.pg"), "vm.a2b.gn");
@@ -9259,8 +9373,7 @@ static Function *getOrCreateVmA2BHelper(Module &M, unsigned Bits,
       }
     }
   }
-  Value *Carry = B.CreateShl(G, ConstantInt::get(ITy, 1), "vm.a2b.c");
-  Value *MaskedOut = B.CreateXor(P0Masked, Carry, "vm.a2b.v");
+  Value *MaskedOut = B.CreateShl(G, ConstantInt::get(ITy, 1), "vm.a2b.c");
 
   // Output transport keying with `TKey` (6 algebraic modes).
   Function *FshlFn =
@@ -10045,8 +10158,51 @@ static Function *getOrCreateVmReadFieldHelper(Module &M, unsigned Bits,
   Value *Slot = emitMixBytecodeSlot(B, Slot0, HP, "vm.rf.slot");
   Value *Mask = B.CreateXor(Slot, BaseKey, "vm.rf.mk");
   Value *Idx = B.CreateXor(Word, Mask, "vm.rf.idx");
+  // Target O: Verify the 22-bit per-record/per-field operand integrity MAC
+  // packed into bits 10..31 of keyed bytecode slot words. Any out-of-band
+  // index patching (e.g., Unicorn context-replay arbitrary-index probing)
+  // produces TagErr != 0 and silently avalanches TKey -> EffKey mismatch.
+  Value *CleanIdx = B.CreateAnd(Idx, B.getInt32(0x3ffu), "vm.rf.ci");
+  Value *GotTag = B.CreateLShr(Idx, B.getInt32(10u), "vm.rf.gt");
+  Value *ExpTag =
+      emitVmOperandTag22(B, KeyPc, FieldIdx, CleanIdx, BaseKey, HP, "vm.rf");
+  Value *HasKeyedBc =
+      B.CreateICmpNE(FieldStride, B.getInt32(0), "vm.rf.hkb");
+  Value *CheckTag = HasKeyedBc;
+  if (Bits == 32 || Bits == 64) {
+    // On domain pools (PoolCtx[8] != null), bits 10..31 carry the 22-bit
+    // per-register VRegDomain secret key (consumed by the caller's inline
+    // D_{Key22, Salt} decoder), not Tag22.
+    Value *DomCtxPtr = B.CreateLoad(
+        PtrTy,
+        B.CreateInBoundsGEP(PoolCtxTy, PCtx,
+                            {ConstantInt::get(I32, 0), ConstantInt::get(I32, 8)}),
+        "vm.rf.dom");
+    CheckTag = B.CreateAnd(
+        HasKeyedBc,
+        B.CreateICmpEQ(DomCtxPtr, ConstantPointerNull::get(PtrTy),
+                       "vm.rf.nodom"),
+        "vm.rf.ct");
+  }
+  Value *TagErr = B.CreateSelect(
+      CheckTag, B.CreateXor(GotTag, ExpTag, "vm.rf.te0"), B.getInt32(0),
+      "vm.rf.te");
+  Value *Err32 =
+      B.CreateMul(TagErr, B.getInt32(HP.OpTagErrMul), "vm.rf.em32");
+  Value *ErrM = nullptr;
+  if (Bits == 64) {
+    Value *EZ = B.CreateZExt(Err32, I64, "vm.rf.ez");
+    ErrM = B.CreateXor(EZ, B.CreateShl(EZ, ConstantInt::get(I64, 32), "vm.rf.es"),
+                       "vm.rf.em");
+  } else if (Bits == 32) {
+    ErrM = Err32;
+  } else {
+    ErrM = B.CreateTrunc(Err32, MTy, "vm.rf.em");
+  }
+  Value *CheckedTKey = B.CreateXor(TKey, ErrM, "vm.rf.tkc");
   CallInst *Call = B.CreateCall(
-      ReadFn, permuteVmReadArgs(Variant, PCtx, Idx, TKey), "vm.rf.rd");
+      ReadFn, permuteVmReadArgs(Variant, PCtx, CleanIdx, CheckedTKey),
+      "vm.rf.rd");
   Call->setCallingConv(CallingConv::Fast);
   Call->setTailCall(true);
   B.CreateRet(Call);
@@ -10092,7 +10248,8 @@ static std::pair<Value *, Value *>
 emitVmWriteEncodeShares(IRBuilder<> &B, Module &M, unsigned Bits,
                         unsigned Variant, Value *ShareA, Value *ShareB,
                         Value *WTKey, const VmHelperParams &HP,
-                        const char *Pfx) {
+                        const char *Pfx,
+                        const std::function<Value *(Value *)> &DeferredShareB = {}) {
   Variant %= kVmWriteVariants;
   IntegerType *MTy = cast<IntegerType>(ShareA->getType());
   Function *FshlFn =
@@ -10103,43 +10260,56 @@ emitVmWriteEncodeShares(IRBuilder<> &B, Module &M, unsigned Bits,
   Value *AddC = ConstantInt::get(MTy, HP.writeAdd(Variant, Bits));
   Value *RotC = ConstantInt::get(MTy, HP.writeRot(Variant, Bits));
   std::string P(Pfx);
+  auto GetB = [&](Value *EncFromA) -> Value * {
+    return DeferredShareB ? DeferredShareB(EncFromA) : ShareB;
+  };
   switch (Variant) {
-  case 0:
-    return {B.CreateXor(ShareA, WTKey, P + ".ea0"),
-            B.CreateAdd(ShareB, B.CreateMul(WTKey, MulC, P + ".em0"),
-                        P + ".eb0")};
+  case 0: {
+    Value *EA = B.CreateXor(ShareA, WTKey, P + ".ea0");
+    Value *SB = GetB(EA);
+    return {EA, B.CreateAdd(SB, B.CreateMul(WTKey, MulC, P + ".em0"),
+                            P + ".eb0")};
+  }
   case 1: {
     Value *AX = B.CreateXor(ShareA, WTKey, P + ".ax1");
-    return {B.CreateCall(FshlFn, {AX, AX, RotC}, P + ".ea1"),
-            B.CreateSub(ShareB, WTKey, P + ".eb1")};
+    Value *EA = B.CreateCall(FshlFn, {AX, AX, RotC}, P + ".ea1");
+    Value *SB = GetB(EA);
+    return {EA, B.CreateSub(SB, WTKey, P + ".eb1")};
   }
-  case 2:
-    // Swapped: ShareB -> arg2, ShareA -> arg3.
-    return {B.CreateXor(ShareB, B.CreateMul(WTKey, MulC, P + ".em2"),
-                        P + ".ea2"),
-            B.CreateSub(B.CreateXor(ShareA, WTKey, P + ".ax2"), AddC,
-                        P + ".eb2")};
+  case 2: {
+    // Swapped: ShareB -> arg2, ShareA -> arg3. Encode ShareA -> arg3 FIRST so
+    // ShareA is dead before DeferredShareB materializes ShareB!
+    Value *EB = B.CreateSub(B.CreateXor(ShareA, WTKey, P + ".ax2"), AddC,
+                            P + ".eb2");
+    Value *SB = GetB(EB);
+    return {B.CreateXor(SB, B.CreateMul(WTKey, MulC, P + ".em2"), P + ".ea2"),
+            EB};
+  }
   case 3: {
-    Value *BS = B.CreateAdd(ShareB, AddC, P + ".ba3");
-    return {B.CreateSub(B.CreateXor(ShareA, B.CreateMul(WTKey, MulC, P + ".em3"),
-                                    P + ".ax3"),
-                        AddC, P + ".ea3"),
-            B.CreateCall(FshrFn, {BS, BS, RotC}, P + ".eb3")};
+    Value *EA = B.CreateSub(
+        B.CreateXor(ShareA, B.CreateMul(WTKey, MulC, P + ".em3"), P + ".ax3"),
+        AddC, P + ".ea3");
+    Value *SB = GetB(EA);
+    Value *BS = B.CreateAdd(SB, AddC, P + ".ba3");
+    return {EA, B.CreateCall(FshrFn, {BS, BS, RotC}, P + ".eb3")};
   }
   case 4: {
-    // Swapped + rotated.
-    Value *BA = B.CreateAdd(ShareB, WTKey, P + ".ba4");
-    return {B.CreateCall(FshlFn, {BA, BA, RotC}, P + ".ea4"),
-            B.CreateXor(B.CreateSub(ShareA, AddC, P + ".as4"),
-                        B.CreateMul(WTKey, MulC, P + ".em4"), P + ".eb4")};
+    // Swapped + rotated: encode ShareA -> arg3 FIRST.
+    Value *EB = B.CreateXor(B.CreateSub(ShareA, AddC, P + ".as4"),
+                            B.CreateMul(WTKey, MulC, P + ".em4"), P + ".eb4");
+    Value *SB = GetB(EB);
+    Value *BA = B.CreateAdd(SB, WTKey, P + ".ba4");
+    return {B.CreateCall(FshlFn, {BA, BA, RotC}, P + ".ea4"), EB};
   }
   default: {
-    // Swapped + right-rotated.
-    Value *BX = B.CreateXor(ShareB, AddC, P + ".bx5");
+    // Swapped + right-rotated: encode ShareA -> arg3 FIRST.
+    Value *EB = B.CreateXor(B.CreateAdd(ShareA, WTKey, P + ".aa5"),
+                            B.CreateMul(WTKey, MulC, P + ".em5"), P + ".eb5");
+    Value *SB = GetB(EB);
+    Value *BX = B.CreateXor(SB, AddC, P + ".bx5");
     return {B.CreateAdd(B.CreateCall(FshrFn, {BX, BX, RotC}, P + ".er5"), WTKey,
                         P + ".ea5"),
-            B.CreateXor(B.CreateAdd(ShareA, WTKey, P + ".aa5"),
-                        B.CreateMul(WTKey, MulC, P + ".em5"), P + ".eb5")};
+            EB};
   }
   }
 }
@@ -10242,9 +10412,11 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
   Value *RegStepMul = emitVmLoadWCtxKey(B, WCtxPtr, 1, HP, "vm.ww.smul");
   Value *TagPoolSalt = emitVmLoadWCtxKey(B, WCtxPtr, 2, HP, "vm.ww.nsalt");
   Value *TagStorSalt = emitVmLoadWCtxKey(B, WCtxPtr, 3, HP, "vm.ww.ssalt");
-  Value *Mask =
-      TruncTo(emitVmLoadWCtxKey(B, WCtxPtr, 4, HP, "vm.ww.mask"), I32,
-              "vm.ww.mask32");
+  Value *RawW4 = emitVmLoadWCtxKey(B, WCtxPtr, 4, HP, "vm.ww.mask");
+  Value *Mask = TruncTo(RawW4, I32, "vm.ww.mask32");
+  Value *DecoyBase = TruncTo(
+      B.CreateLShr(RawW4, ConstantInt::get(I64, 32), "vm.ww.dbsh"), I32,
+      "vm.ww.db");
 
   Value *IdxN = Wide ? B.CreateZExt(Index, I64, "vm.ww.idx") : Index;
   Value *SlotKey = B.CreateXor(
@@ -10522,8 +10694,95 @@ static Function *getOrCreateVmWriteHelper(Module &M, unsigned Bits,
                   EmitTagTermAt(B, NX64, SPosMix), "vm.ww.newtag");
   Value *DT = B.CreateSub(NewTagSum, OldTagPhi, "vm.ww.dt");
   Value *NextTag = B.CreateAdd(CurTag, DT, "vm.ww.tag.next");
+  Value *FinalTag = NextTag;
+  if (Bits >= 32) {
+    // Target O v2: Tag-verified decoy ciphertext refresh on 3 randomly
+    // scattered unused pool slots packed into `WriteCtx[4] >> 32`:
+    //   bit 30 = enabled, bits [0..9] = d0, [10..19] = d1, [20..29] = d2
+    // Scattered physical slots defeat `i >= Count` filtering while keeping
+    // EmitTagDelta 100% invariant.
+    BasicBlock *PreDecoyBB = B.GetInsertBlock();
+    BasicBlock *DecoyBB = BasicBlock::Create(C, "decoy", Fn);
+    BasicBlock *DoneBB = BasicBlock::Create(C, "done", Fn);
+    Value *HasDecoy = B.CreateICmpNE(
+        B.CreateAnd(DecoyBase, B.getInt32(1u << 30u), "vm.ww.hdm"),
+        B.getInt32(0), "vm.ww.hd");
+    Value *DoDecoy = B.CreateAnd(AdvanceStep, HasDecoy, "vm.ww.dodec");
+    B.CreateCondBr(DoDecoy, DecoyBB, DoneBB);
+
+    B.SetInsertPoint(DecoyBB);
+    Value *D0 = B.CreateAnd(DecoyBase, B.getInt32(0x3ffu), "vm.ww.d0");
+    Value *D1 = B.CreateAnd(B.CreateLShr(DecoyBase, B.getInt32(10u), "vm.ww.d1s"),
+                            B.getInt32(0x3ffu), "vm.ww.d1");
+    Value *D2 = B.CreateAnd(B.CreateLShr(DecoyBase, B.getInt32(20u), "vm.ww.d2s"),
+                            B.getInt32(0x3ffu), "vm.ww.d2");
+    Value *DecSel = B.CreateAnd(
+        B.CreateXor(TruncTo(NextStep, I32, "vm.ww.ds0"), Index, "vm.ww.ds1"),
+        B.getInt32(3u), "vm.ww.ds");
+    Value *D01 = B.CreateSelect(
+        B.CreateICmpEQ(DecSel, B.getInt32(0u), "vm.ww.ds0q"), D0, D1,
+        "vm.ww.d01");
+    Value *DIdx = B.CreateSelect(
+        B.CreateICmpUGE(DecSel, B.getInt32(2u), "vm.ww.ds2q"), D2, D01,
+        "vm.ww.di");
+    Value *DIdxN = Wide ? B.CreateZExt(DIdx, I64, "vm.ww.din") : DIdx;
+    Value *DSlotKey = B.CreateXor(
+        B.CreateAdd(B.CreateMul(DIdxN, RegMulN, "vm.ww.dtm"), RegAddN,
+                    "vm.ww.dba"),
+        RegSaltN, "vm.ww.dsk");
+    Value *DSIdx = B.CreateAnd(
+        B.CreateXor(
+            B.CreateAdd(B.CreateMul(DIdx, StorMul32, "vm.ww.dsm"), SaltShr32,
+                        "vm.ww.dsa"),
+            TruncTo(RegAddN, I32, "vm.ww.da32"), "vm.ww.dsx"),
+        Mask, "vm.ww.dsperm");
+    Value *DSlotAddr = B.CreateInBoundsGEP(MTy, StorPtr, {DSIdx}, "vm.ww.dsp");
+    Value *DNIdx = B.CreateAnd(TruncTo(DSlotKey, I32, "vm.ww.dk32"), Mask,
+                               "vm.ww.dnperm");
+    Value *DNonceAddr =
+        B.CreateInBoundsGEP(NTy, NoncePtr, {DNIdx}, "vm.ww.dnp");
+    Value *OldDX = B.CreateLoad(MTy, DSlotAddr, "vm.ww.odx");
+    Value *OldDB = B.CreateLoad(NTy, DNonceAddr, "vm.ww.odb");
+    Value *ODX64 = Bits == 64 ? OldDX : B.CreateZExt(OldDX, I64, "vm.ww.odx64");
+    Value *ODB64 = Wide ? OldDB : B.CreateZExt(OldDB, I64, "vm.ww.odb64");
+    Value *DNPos = B.CreateAdd(TagPoolSalt, B.CreateZExt(DNIdx, I64, "vm.ww.dni"),
+                               "vm.ww.dnpm");
+    Value *DSPos = B.CreateAdd(TagStorSalt, B.CreateZExt(DSIdx, I64, "vm.ww.dsi"),
+                               "vm.ww.dspm");
+    Value *OldDTag =
+        B.CreateAdd(EmitTagTermAt(B, ODB64, DNPos),
+                    EmitTagTermAt(B, ODX64, DSPos), "vm.ww.odtag");
+    Value *Noise64 = B.CreateXor(
+        B.CreateMul(B.CreateXor(NextStep, NX64, "vm.ww.dn0"), RegStepMul,
+                    "vm.ww.dn1"),
+        NB64, "vm.ww.dn2");
+    Value *NewDX = B.CreateFreeze(TruncTo(Noise64, MTy, "vm.ww.ndx0"),
+                                  "vm.ww.ndx");
+    Value *NewDB = B.CreateFreeze(
+        TruncTo(B.CreateXor(B.CreateLShr(Noise64, ConstantInt::get(I64, 17),
+                                         "vm.ww.ndb0"),
+                            NextStep, "vm.ww.ndb1"),
+                NTy, "vm.ww.ndb2"),
+        "vm.ww.ndb");
+    B.CreateStore(NewDX, DSlotAddr);
+    B.CreateStore(NewDB, DNonceAddr);
+    Value *NDX64 = Bits == 64 ? NewDX : B.CreateZExt(NewDX, I64, "vm.ww.ndx64");
+    Value *NDB64 = Wide ? NewDB : B.CreateZExt(NewDB, I64, "vm.ww.ndb64");
+    Value *NewDTag =
+        B.CreateAdd(EmitTagTermAt(B, NDB64, DNPos),
+                    EmitTagTermAt(B, NDX64, DSPos), "vm.ww.ndtag");
+    Value *DecoyTag = B.CreateAdd(
+        NextTag, B.CreateSub(NewDTag, OldDTag, "vm.ww.ddt"), "vm.ww.dtag");
+    B.CreateBr(DoneBB);
+
+    B.SetInsertPoint(DoneBB);
+    PHINode *TagPhi = B.CreatePHI(I64, 2, "vm.ww.ftag");
+    TagPhi->addIncoming(NextTag, PreDecoyBB);
+    TagPhi->addIncoming(DecoyTag, DecoyBB);
+    FinalTag = TagPhi;
+  }
   auto [ScrubStep, ScrubTag] =
-      emitVmReadRetScrubber(B, M, NextStep, NextTag);
+      emitVmReadRetScrubber(B, M, NextStep, FinalTag);
   Value *R0 = B.CreateInsertValue(PoisonValue::get(RetTy), ScrubStep, {0},
                                   "vm.ww.r0");
   Value *R1 = B.CreateInsertValue(R0, ScrubTag, {1}, "vm.ww.r1");
@@ -10950,7 +11209,11 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
       B.CreateAdd(IdxKey, B.CreateMul(IdxPhi, IdxStride, "vm.cinit.is"),
                   "vm.cinit.im0"),
       TruncTo(StepMix, I32, "vm.cinit.im1"), "vm.cinit.im");
-  Value *PhysIdx = B.CreateXor(RawIdx, IdxMask, "vm.cinit.pi");
+  Value *RawPhysIdx = B.CreateXor(RawIdx, IdxMask, "vm.cinit.pi");
+  Value *PhysIdx =
+      DomCtxPtr ? B.CreateAnd(RawPhysIdx, ConstantInt::get(I32, 0x3ffu),
+                              "vm.cinit.ci")
+                : RawPhysIdx;
   Value *EncC = B.CreateLoad(
       MTy, B.CreateInBoundsGEP(MTy, ValArrPtr, {IdxPhi}, "vm.cinit.vp"),
       "vm.cinit.rv");
@@ -10984,10 +11247,10 @@ static Function *getOrCreateVmCInitHelper(Module &M, unsigned Bits,
   Value *Rot = emitVmRot(B, BNT, SlotKey, MTy, Wide, HP, "vm.wc");
   Value *EncConst = nullptr;
   if (DomCtxPtr) {
-    // Zero-plaintext rolling-epoch domain encoding directly from (EncC, EntryKey)
-    // shares using the exact epoch-0 stamped InitMix BNT stored into NonceStorage:
-    //   TA = (EncC ^ SlotK), T = (TA ^ EntryKey) == Plain ^ SlotK, Y = F(T).
-    VmDomSlotParams SP = emitVmDomSlotParams(B, Bits, PhysIdx, BNT, DomBase,
+    // Target O v3: Fold per-register Key22 (upper 22 bits of RawPhysIdx)
+    // directly into E_inner via `emitVmDomSlotParams(..., RawPhysIdx, ...)`
+    // while keeping E_outer (`SlotQ2`/`Rot`) keyed strictly by `PhysIdx`.
+    VmDomSlotParams SP = emitVmDomSlotParams(B, Bits, RawPhysIdx, BNT, DomBase,
                                              DomSalt, DomGuard, HP, "vm.wcd");
     Value *SlotK = emitVmDomSlotK(
         B, Bits, SP.SM, SP.CleanIdxW, SP.GuardW, SP.BaseW, SP.SaltW, HP,
@@ -11708,13 +11971,95 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       ++N;
     return RegLogToPhys[N][LogSlot];
   };
-  // Packs 22 bits of independent seeded random noise into bits 10..31 of every
-  // bytecode register-slot word (all VM pools have <= 512 slots, masked with
-  // `& 0x3ff` at runtime). Eliminates the shared top-27-bit zero prefix across
-  // used register-slot fields so neither unused words nor small-slot prefixes
-  // leak `BaseKey ^ MemberBcKey` statically from `.rdata`.
-  auto EncodeRecordSlot = [&](Type *Ty, uint32_t LogSlot) -> uint32_t {
-    uint32_t Phys = PermuteSlot(Ty, LogSlot);
+  // Packs 22 bits of independent seeded random noise (or per-register
+  // VRegDomain secret / Tag22) into bits 10..31 of every bytecode register-slot
+  // word (all VM pools have <= 1024 slots, masked with `& 0x3ff` at runtime).
+  SmallVector<uint32_t, 16> PoolNSize(P.Pools.size(), 0u);
+  SmallVector<uint32_t, 16> DecoySlotBase(P.Pools.size(), 0u);
+  SmallVector<SmallVector<uint32_t, 64>, 16> VRegKey22(P.Pools.size());
+  bool HasDomPoolPlan = false;
+  for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
+    const Pool &Pool = P.Pools[PoolIdx];
+    if (IsMaskedPoolType(Pool.Ty)) {
+      unsigned SW = MaskIntTy(Pool.Ty)->getBitWidth();
+      if (SW == 32 || SW == 64)
+        HasDomPoolPlan = true;
+      bool WantDecoys = UseThreadedDispatch && (SW == 32 || SW == 64) &&
+                        Pool.Count + 3u <= 1024u;
+      uint32_t MinSize = WantDecoys ? std::max<uint32_t>(8u, Pool.Count + 3u)
+                                    : Pool.Count;
+      uint32_t NSize = 1;
+      while (NSize < MinSize)
+        NSize <<= 1;
+      PoolNSize[PoolIdx] = NSize;
+    } else {
+      PoolNSize[PoolIdx] = Pool.Count;
+    }
+  }
+  const bool UseVRegDomainPlan =
+      UseThreadedDispatch && UseRegMask && CanBarrier &&
+      P.EnableOpaqueDispatch && P.EnableKeyedBytecode && HasDomPoolPlan;
+  auto IsVRegDomPoolTy = [&](Type *Ty) -> bool {
+    if (!UseVRegDomainPlan || !IsMaskedPoolType(Ty))
+      return false;
+    unsigned W = MaskIntTy(Ty)->getBitWidth();
+    return W == 32 || W == 64;
+  };
+  if (UseVRegDomainPlan) {
+    uint64_t VRegKeySeed = Seed ^ UINT64_C(0x565245474b455932);
+    for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
+      if (!IsVRegDomPoolTy(P.Pools[PoolIdx].Ty))
+        continue;
+      uint32_t NSize = PoolNSize[PoolIdx];
+      VRegKey22[PoolIdx].resize(NSize, 0u);
+      for (uint32_t I = 0; I != NSize; ++I) {
+        uint32_t K =
+            static_cast<uint32_t>(nextRandom(VRegKeySeed)) & UINT32_C(0x3fffff);
+        if (K == 0u)
+          K = 0x15a37u;
+        VRegKey22[PoolIdx][I] = K;
+      }
+    }
+  }
+  auto PackVRegWord = [&](unsigned PoolIdx, uint32_t PhysIdx) -> uint32_t {
+    if (UseVRegDomainPlan && PoolIdx < VRegKey22.size() &&
+        PhysIdx < VRegKey22[PoolIdx].size() && VRegKey22[PoolIdx][PhysIdx] != 0u)
+      return (VRegKey22[PoolIdx][PhysIdx] << 10u) | (PhysIdx & UINT32_C(0x3ff));
+    return PhysIdx;
+  };
+  SmallVector<uint32_t, 64> HandlerUseCount(P.Handlers.size(), 0u);
+  SmallVector<uint32_t, 64> HandlerSoleRecord(P.Handlers.size(), UINT32_MAX);
+  for (uint32_t Log = 0; Log != NumRecords; ++Log) {
+    uint32_t HIdx = P.Records[Log].HandlerIndex;
+    if (HandlerUseCount[HIdx]++ == 0u)
+      HandlerSoleRecord[HIdx] = Log;
+  }
+  std::vector<SmallVector<uint8_t, 16>> RecordSlotPool(
+      NumRecords, SmallVector<uint8_t, 16>(RecordWords, 0xffu));
+  std::vector<SmallVector<uint16_t, 16>> RecordSlotPhys(
+      NumRecords, SmallVector<uint16_t, 16>(RecordWords, 0u));
+  const uint32_t *CurRecWordsBase = nullptr;
+  uint16_t *CurRecSlotMaskPtr = nullptr;
+  SmallVector<uint8_t, 16> *CurRecSlotPoolPtr = nullptr;
+  SmallVector<uint16_t, 16> *CurRecSlotPhysPtr = nullptr;
+  auto EncodeRecordSlot = [&](Type *Ty, uint32_t &LogSlotRef) -> uint32_t {
+    uint32_t Phys = PermuteSlot(Ty, LogSlotRef);
+    if (CurRecWordsBase && CurRecSlotMaskPtr) {
+      ptrdiff_t FIdx = &LogSlotRef - CurRecWordsBase;
+      if (FIdx > 0 && FIdx < static_cast<ptrdiff_t>(RecordWords)) {
+        *CurRecSlotMaskPtr |= static_cast<uint16_t>(1u << FIdx);
+        if (CurRecSlotPoolPtr && CurRecSlotPhysPtr && IsVRegDomPoolTy(Ty)) {
+          unsigned PIdx = 0;
+          while (P.Pools[PIdx].Ty != Ty)
+            ++PIdx;
+          if (PIdx < 255u) {
+            (*CurRecSlotPoolPtr)[FIdx] = static_cast<uint8_t>(PIdx);
+            (*CurRecSlotPhysPtr)[FIdx] =
+                static_cast<uint16_t>(Phys & UINT32_C(0x3ff));
+          }
+        }
+      }
+    }
     if (P.EnableKeyedBytecode && P.EnableOpaqueDispatch) {
       uint32_t HighNoise =
           static_cast<uint32_t>(nextRandom(PadNoiseSeed)) & ~UINT32_C(0x3ff);
@@ -11776,6 +12121,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   // (`Counter(W[k] ^ (i*PcStride + k*FieldStride)).most_common(1)`) cannot
   // recover `BaseKey ^ MemberBcKey` from zero-padded unused fields.
   std::vector<uint16_t> RecordUsedMask(NumRecords, 1u);
+  std::vector<uint16_t> RecordSlotMask(NumRecords, 0u);
 
   if (P.EnableOpaqueDispatch) {
     SmallVector<uint32_t, MaxRecords> PhysPerm(PhysNumRecords);
@@ -11842,7 +12188,33 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
         auto &Perm = RegLogToPhys[PoolIdx];
         const uint32_t Count = static_cast<uint32_t>(Perm.size());
-        if (Count > 1) {
+        const uint32_t NSize = PoolNSize[PoolIdx];
+        bool ScatterDecoys = false;
+        if (IsMaskedPoolType(P.Pools[PoolIdx].Ty)) {
+          unsigned SW = MaskIntTy(P.Pools[PoolIdx].Ty)->getBitWidth();
+          ScatterDecoys = UseThreadedDispatch && (SW == 32 || SW == 64) &&
+                          NSize >= 8u && Count + 3u <= NSize && NSize <= 1024u;
+        }
+        if (ScatterDecoys) {
+          // Target O v2: Shuffle all NSize physical slots together so both
+          // live registers and the 3 decoy slots are scattered across 0..NSize-1.
+          SmallVector<uint32_t, 128> AllPhys(NSize);
+          for (uint32_t I = 0; I != NSize; ++I)
+            AllPhys[I] = I;
+          for (uint32_t I = NSize; I > 1; --I) {
+            uint32_t J = static_cast<uint32_t>(nextRandom(OpaqueSeed) % I);
+            std::swap(AllPhys[I - 1], AllPhys[J]);
+          }
+          if (Count > 0 && AllPhys[0] == 0)
+            std::swap(AllPhys[0], AllPhys[1]);
+          for (uint32_t I = 0; I != Count; ++I)
+            Perm[I] = AllPhys[I];
+          DecoySlotBase[PoolIdx] =
+              (UINT32_C(1) << 30u) |
+              ((AllPhys[Count + 2u] & UINT32_C(0x3ff)) << 20u) |
+              ((AllPhys[Count + 1u] & UINT32_C(0x3ff)) << 10u) |
+              (AllPhys[Count] & UINT32_C(0x3ff));
+        } else if (Count > 1) {
           for (uint32_t I = Count; I > 1; --I) {
             uint32_t J = static_cast<uint32_t>(nextRandom(OpaqueSeed) % I);
             std::swap(Perm[I - 1], Perm[J]);
@@ -11898,6 +12270,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Record &R = P.Records[Log];
       const Handler &H = P.Handlers[R.HandlerIndex];
       uint16_t Used = 1u;
+      uint16_t Slots = 0u;
+      CurRecWordsBase = R.Words.data();
+      CurRecSlotMaskPtr = &Slots;
+      CurRecSlotPoolPtr = &RecordSlotPool[Log];
+      CurRecSlotPhysPtr = &RecordSlotPhys[Log];
       auto MarkUsed = [&](unsigned Idx) {
         if (Idx < RecordWords)
           Used |= static_cast<uint16_t>(1u << Idx);
@@ -12314,7 +12691,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         break;
       }
       RecordUsedMask[Log] = Used;
+      RecordSlotMask[Log] = Slots;
     }
+    CurRecWordsBase = nullptr;
+    CurRecSlotMaskPtr = nullptr;
+    CurRecSlotPoolPtr = nullptr;
+    CurRecSlotPhysPtr = nullptr;
   }
 
   SmallVector<Constant *, MaxRecords> NextWords;
@@ -12393,6 +12775,20 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (!IsDecoy && UseNonlinearBc && FieldIdx > 0 &&
           !(RecordUsedMask[LogIdx] & (1u << FieldIdx))) {
         W = static_cast<uint32_t>(nextRandom(PadNoiseSeed));
+      }
+      if (!IsDecoy && UseNonlinearBc && FieldIdx > 0 &&
+          (RecordSlotMask[LogIdx] & (1u << FieldIdx))) {
+        uint32_t CleanPhys = W & UINT32_C(0x3ff);
+        uint8_t PIdx = RecordSlotPool[LogIdx][FieldIdx];
+        if (UseVRegDomainPlan && PIdx != 0xffu &&
+            PIdx < VRegKey22.size() && CleanPhys < VRegKey22[PIdx].size() &&
+            VRegKey22[PIdx][CleanPhys] != 0u) {
+          W = (VRegKey22[PIdx][CleanPhys] << 10u) | CleanPhys;
+        } else {
+          uint32_t Tag22 = computeVmOperandTag22Host(
+              RecPcKeyHost, FieldIdx, CleanPhys, BaseKey ^ RecMemberKey, HP);
+          W = (Tag22 << 10u) | CleanPhys;
+        }
       }
       if (P.EnableKeyedBytecode) {
         uint32_t SlotBase =
@@ -12571,6 +12967,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   if (F.hasPersonalityFn())
     T.setPersonalityFn(F.getPersonalityFn());
   uint64_t ThreadSeed = Seed ^ UINT64_C(0x544852454144564d);
+  uint64_t PolyMaskSeed =
+      (Seed ^ UINT64_C(0x504f4c594d41534b)) + UINT64_C(0x9e3779b97f4a7c15);
   BasicBlock *Entry = BasicBlock::Create(C, "vm.entry", &T);
   BasicBlock *Dispatch = BasicBlock::Create(C, "vm.dispatch", &T);
   BasicBlock *Invalid = BasicBlock::Create(C, "vm.invalid", &T);
@@ -12625,14 +13023,13 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   SmallVector<AllocaInst *, 16> Storage;
   SmallVector<AllocaInst *, 16> NonceStorage;
   SmallVector<uint32_t, 16> NoncePoolMask;
-  for (const Pool &Pool : P.Pools) {
+  for (unsigned PoolIdx = 0; PoolIdx != P.Pools.size(); ++PoolIdx) {
+    const Pool &Pool = P.Pools[PoolIdx];
     if (IsMaskedPoolType(Pool.Ty)) {
       IntegerType *STy = MaskIntTy(Pool.Ty);
       IntegerType *NTy =
           STy->getBitWidth() > 32 ? I64 : cast<IntegerType>(I32);
-      uint32_t NSize = 1;
-      while (NSize < Pool.Count)
-        NSize <<= 1;
+      uint32_t NSize = PoolNSize[PoolIdx];
       Storage.push_back(B.CreateAlloca(ArrayType::get(STy, NSize),
                                        nullptr, "vm.registers"));
       NonceStorage.push_back(B.CreateAlloca(ArrayType::get(NTy, NSize),
@@ -13303,9 +13700,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Ctx->setAlignment(Align(8));
     IRBuilder<> SB(ReadCtxInitAnchor->getParent(),
                    std::next(ReadCtxInitAnchor->getIterator()));
+    uint64_t MaskAndDecoy =
+        static_cast<uint64_t>(NoncePoolMask[PoolIdx]) |
+        (static_cast<uint64_t>(DecoySlotBase[PoolIdx]) << 32u);
     Value *Vals[6] = {AffAVal, RegStepMulVal, TagPoolSaltVals[PoolIdx],
                       TagStorSaltVals[PoolIdx],
-                      ConstantInt::get(I64, NoncePoolMask[PoolIdx]),
+                      ConstantInt::get(I64, MaskAndDecoy),
                       RegSaltVal};
     for (unsigned K = 0; K != 6; ++K) {
       unsigned Phys = HP.WCtxPerm[K];
@@ -13748,6 +14148,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     unsigned W = MTy->getBitWidth();
     uint64_t Mask = VmHelperParams::maskBits(W);
     uint64_t SiteC = (nextRandom(ThreadSeed) | UINT64_C(1)) & Mask;
+    uint64_t SiteC2 = (nextRandom(PolyMaskSeed) | UINT64_C(1)) & Mask;
+    uint64_t SiteOdd = (nextRandom(PolyMaskSeed) | UINT64_C(1)) & Mask;
+    if (SiteOdd == 1u)
+      SiteOdd = 3u & Mask;
+    unsigned EncMode = static_cast<unsigned>(nextRandom(PolyMaskSeed) % 4u);
     Value *MaskBase = CurStepVal ? CurStepVal : RegSaltVal;
     auto [DomMask, DomBase, DomSalt, DomGuard] = GetDomScalars();
     VmDomSlotParams SP =
@@ -13762,24 +14167,92 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *D = TruncOrSame(D64, MTy, "vm.de.dt");
     Function *FshlFn =
         Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
-    Value *TA =
-        MaskBarrier(B.CreateXor(ShareA, SlotK, "vm.de.ta"), "vm.de.tab");
-    Value *RA = MaskBarrier(
-        B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.de.ra"), "vm.de.rab");
-    Value *ShareBOrd = ShareB;
-    if (CanBarrier) {
+    auto OrderShareB = [&](Value *Dep) -> Value * {
+      if (!CanBarrier)
+        return ShareB;
       FunctionType *OrdTy = FunctionType::get(MTy, {MTy, MTy}, false);
       InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
-      CallInst *CI = B.CreateCall(OrdAsm, {ShareB, RA}, "vm.de.ord");
+      CallInst *CI = B.CreateCall(OrdAsm, {ShareB, Dep}, "vm.de.ord");
       CI->setDoesNotThrow();
       CI->addFnAttr(Attribute::WillReturn);
       CI->setMemoryEffects(MemoryEffects::none());
-      ShareBOrd = CI;
+      return CI;
+    };
+    Value *T = nullptr;
+    if (EncMode == 0u) {
+      Value *TA =
+          MaskBarrier(B.CreateXor(ShareA, SlotK, "vm.de.ta"), "vm.de.tab");
+      Value *RA = MaskBarrier(
+          B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.de.ra"), "vm.de.rab");
+      Value *ShareBOrd = OrderShareB(RA);
+      Value *RB = MaskBarrier(
+          B.CreateCall(FshlFn, {ShareBOrd, ShareBOrd, SP.PreRot}, "vm.de.rb"),
+          "vm.de.rbb");
+      T = MaskBarrier(B.CreateXor(RA, RB, "vm.de.t"), "vm.de.tb");
+    } else if (EncMode == 1u) {
+      Value *EMBase = TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.de.ems"),
+                                  MTy, "vm.de.emt");
+      Value *EM = MaskBarrier(
+          B.CreateXor(B.CreateMul(EMBase, ConstantInt::get(MTy, SiteOdd),
+                                  "vm.de.emm"),
+                      ConstantInt::get(MTy, SiteC2), "vm.de.em"),
+          "vm.de.emb");
+      Value *TA0 =
+          MaskBarrier(B.CreateXor(ShareA, EM, "vm.de.ta0"), "vm.de.ta0b");
+      Value *TA =
+          MaskBarrier(B.CreateXor(TA0, SlotK, "vm.de.ta"), "vm.de.tab");
+      Value *RA = MaskBarrier(
+          B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.de.ra"), "vm.de.rab");
+      Value *ShareBOrd = OrderShareB(RA);
+      Value *TB =
+          MaskBarrier(B.CreateXor(ShareBOrd, EM, "vm.de.tb0"), "vm.de.tb0b");
+      Value *RB = MaskBarrier(
+          B.CreateCall(FshlFn, {TB, TB, SP.PreRot}, "vm.de.rb"), "vm.de.rbb");
+      T = MaskBarrier(B.CreateXor(RA, RB, "vm.de.t"), "vm.de.tb");
+    } else if (EncMode == 2u) {
+      Value *EM = MaskBarrier(
+          B.CreateXor(B.CreateAdd(TruncOrSame(MaskBase, MTy, "vm.de.em2t"),
+                                  ConstantInt::get(MTy, SiteC2), "vm.de.em2a"),
+                      SP.GuardW, "vm.de.em2"),
+          "vm.de.em2b");
+      Value *TA = MaskBarrier(
+          B.CreateNot(B.CreateXor(ShareA, EM, "vm.de.ta2x"), "vm.de.ta2n"),
+          "vm.de.tab");
+      Value *RA0 = MaskBarrier(
+          B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.de.ra0"),
+          "vm.de.ra0b");
+      Value *SKR = MaskBarrier(
+          B.CreateCall(FshlFn, {SlotK, SlotK, SP.PreRot}, "vm.de.skr"),
+          "vm.de.skrb");
+      Value *RA = MaskBarrier(B.CreateXor(RA0, SKR, "vm.de.ra"), "vm.de.rab");
+      Value *ShareBOrd = OrderShareB(RA);
+      Value *TB = MaskBarrier(
+          B.CreateNot(B.CreateXor(ShareBOrd, EM, "vm.de.tb2x"), "vm.de.tb2n"),
+          "vm.de.tb2b");
+      Value *RB = MaskBarrier(
+          B.CreateCall(FshlFn, {TB, TB, SP.PreRot}, "vm.de.rb"), "vm.de.rbb");
+      T = MaskBarrier(B.CreateXor(RA, RB, "vm.de.t"), "vm.de.tb");
+    } else {
+      Value *EM = MaskBarrier(
+          B.CreateAdd(
+              B.CreateMul(B.CreateXor(TruncOrSame(MaskBase, MTy, "vm.de.em3t"),
+                                      SP.BaseW, "vm.de.em3x"),
+                          ConstantInt::get(MTy, SiteOdd), "vm.de.em3m"),
+              ConstantInt::get(MTy, SiteC2), "vm.de.em3"),
+          "vm.de.em3b");
+      Value *SK1 =
+          MaskBarrier(B.CreateXor(SlotK, EM, "vm.de.sk1"), "vm.de.sk1b");
+      Value *TA =
+          MaskBarrier(B.CreateXor(ShareA, SK1, "vm.de.ta"), "vm.de.tab");
+      Value *RA = MaskBarrier(
+          B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.de.ra"), "vm.de.rab");
+      Value *ShareBOrd = OrderShareB(RA);
+      Value *TB =
+          MaskBarrier(B.CreateXor(ShareBOrd, EM, "vm.de.tb3"), "vm.de.tb3b");
+      Value *RB = MaskBarrier(
+          B.CreateCall(FshlFn, {TB, TB, SP.PreRot}, "vm.de.rb"), "vm.de.rbb");
+      T = MaskBarrier(B.CreateXor(RA, RB, "vm.de.t"), "vm.de.tb");
     }
-    Value *RB = MaskBarrier(
-        B.CreateCall(FshlFn, {ShareBOrd, ShareBOrd, SP.PreRot}, "vm.de.rb"),
-        "vm.de.rbb");
-    Value *T = MaskBarrier(B.CreateXor(RA, RB, "vm.de.t"), "vm.de.tb");
     Value *Y = emitVmDomForwardFromT(B, M, W, T, D, EpochKey, SP, FnDomVariant,
                                      HP, "vm.de");
     Value *OutM = B.CreateXor(
@@ -13790,12 +14263,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     return {OutA, OutM};
   };
   auto EmitDomDecodeBool = [&](Type *Ty, Value *Index, Value *Epoch,
-                               Value *RawA,
-                               Value *RawB) -> std::pair<Value *, Value *> {
+                               Value *RawA, Value *RawB,
+                               Value *Key22Override = nullptr)
+      -> std::pair<Value *, Value *> {
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
     uint64_t Mask = VmHelperParams::maskBits(W);
     uint64_t SiteC = (nextRandom(ThreadSeed) | UINT64_C(1)) & Mask;
+    uint64_t SiteC2 = (nextRandom(PolyMaskSeed) | UINT64_C(1)) & Mask;
+    uint64_t SiteOdd = (nextRandom(PolyMaskSeed) | UINT64_C(1)) & Mask;
+    if (SiteOdd == 1u)
+      SiteOdd = 3u & Mask;
+    unsigned SplitMode = static_cast<unsigned>(nextRandom(PolyMaskSeed) % 4u);
+    unsigned RotMode = static_cast<unsigned>(nextRandom(PolyMaskSeed) % 4u);
+    bool SwapShares = (SplitMode == 2u) ||
+                      ((SplitMode == 3u) && ((nextRandom(PolyMaskSeed) & 1u) != 0u));
     Value *MaskBase = CurStepVal ? CurStepVal : RegSaltVal;
     auto [DomMask, DomBase, DomSalt, DomGuard] = GetDomScalars();
     Value *Ep32 = emitVmDomExtractEpoch(B, Epoch, Index, DomGuard, FnDomVariant,
@@ -13804,7 +14286,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         emitVmLoadDomEpochKey(B, DomHist, Ep32, DomMask, HP, "vm.dd.epk");
     VmDomSlotParams SP =
         emitVmDomSlotParams(B, W, Index, Epoch, DomBase, DomSalt, DomGuard, HP,
-                            "vm.dd");
+                            "vm.dd", Key22Override);
     Value *DInv64 = emitVmLoadDomLane(B, DomCtx, SP.Lane32, /*IsInv=*/true,
                                       DomMask, HP, "vm.dd.di");
     Value *DInv = TruncOrSame(DInv64, MTy, "vm.dd.dit");
@@ -13815,15 +14297,110 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
     Function *FshrFn =
         Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
-    Value *OutM = B.CreateXor(
-        TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.dd.ms"), MTy,
-                    "vm.dd.mt"),
-        ConstantInt::get(MTy, SiteC), "vm.dd.m");
-    Value *OutMRot =
-        B.CreateCall(FshlFn, {OutM, OutM, SP.PreRot}, "vm.dd.mr");
-    Value *TX = B.CreateXor(T, OutMRot, "vm.dd.tx");
-    Value *OutA = MaskBarrier(
-        B.CreateCall(FshrFn, {TX, TX, SP.PreRot}, "vm.dd.oa"), "vm.dd.oab");
+    auto UnwrapPreRot = [&](Value *MaskIn) -> Value * {
+      if (RotMode == 0u) {
+        Value *NegRot =
+            B.CreateSub(ConstantInt::get(MTy, 0), SP.PreRot, "vm.dd.nrot");
+        Value *MRot = B.CreateCall(FshrFn, {MaskIn, MaskIn, NegRot}, "vm.dd.mr");
+        Value *TX = B.CreateXor(T, MRot, "vm.dd.tx");
+        return MaskBarrier(B.CreateCall(FshrFn, {TX, TX, SP.PreRot}, "vm.dd.rr"),
+                           "vm.dd.rrb");
+      }
+      if (RotMode == 1u) {
+        Value *Ra = B.CreateOr(
+            B.CreateAnd(
+                B.CreateXor(TruncOrSame(MaskBase, MTy, "vm.dd.rat"),
+                            ConstantInt::get(MTy, SiteC2), "vm.dd.rax"),
+                ConstantInt::get(MTy, W - 1u), "vm.dd.ram"),
+            ConstantInt::get(MTy, 1u), "vm.dd.ra");
+        Value *Rb = B.CreateAnd(B.CreateSub(SP.PreRot, Ra, "vm.dd.rbs"),
+                                ConstantInt::get(MTy, W - 1u), "vm.dd.rb");
+        Value *Tmid = MaskBarrier(B.CreateCall(FshrFn, {T, T, Ra}, "vm.dd.tm"),
+                                  "vm.dd.tmb");
+        Value *MRot = MaskBarrier(
+            B.CreateCall(FshlFn, {MaskIn, MaskIn, Rb}, "vm.dd.mr"), "vm.dd.mrb");
+        Value *TX = B.CreateXor(Tmid, MRot, "vm.dd.tx");
+        return MaskBarrier(B.CreateCall(FshrFn, {TX, TX, Rb}, "vm.dd.rr"),
+                           "vm.dd.rrb");
+      }
+      Value *BAmt = B.CreateSub(ConstantInt::get(MTy, W), SP.PreRot, "vm.dd.ba");
+      Value *MLo = MaskBarrier(B.CreateShl(MaskIn, SP.PreRot, "vm.dd.mlo"),
+                               "vm.dd.mlob");
+      Value *MHi = MaskBarrier(B.CreateLShr(MaskIn, BAmt, "vm.dd.mhi"),
+                               "vm.dd.mhib");
+      Value *MRot = MaskBarrier(B.CreateXor(MLo, MHi, "vm.dd.mr"), "vm.dd.mrb");
+      Value *TX = B.CreateXor(T, MRot, "vm.dd.tx");
+      if (RotMode == 2u) {
+        Value *RLo = MaskBarrier(B.CreateLShr(TX, SP.PreRot, "vm.dd.rlo"),
+                                 "vm.dd.rlob");
+        Value *RHi = MaskBarrier(B.CreateShl(TX, BAmt, "vm.dd.rhi"),
+                                 "vm.dd.rhib");
+        return MaskBarrier(B.CreateXor(RLo, RHi, "vm.dd.rr"), "vm.dd.rrb");
+      }
+      return MaskBarrier(B.CreateCall(FshrFn, {TX, TX, SP.PreRot}, "vm.dd.rr"),
+                         "vm.dd.rrb");
+    };
+    Value *M1 = nullptr;
+    Value *M2 = nullptr;
+    Value *MComb = nullptr;
+    Value *OutA = nullptr;
+    if (SplitMode == 0u) {
+      M1 = B.CreateXor(
+          TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.dd.ms"), MTy,
+                      "vm.dd.mt"),
+          ConstantInt::get(MTy, SiteC), "vm.dd.m");
+      OutA = UnwrapPreRot(M1);
+    } else if (SplitMode == 1u) {
+      M1 = B.CreateXor(
+          TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.dd.ms"), MTy,
+                      "vm.dd.mt"),
+          ConstantInt::get(MTy, SiteC), "vm.dd.m1");
+      M2 = MaskBarrier(
+          B.CreateAdd(
+              B.CreateXor(B.CreateMul(TruncOrSame(MaskBase, MTy, "vm.dd.m2t"),
+                                      ConstantInt::get(MTy, SiteOdd),
+                                      "vm.dd.m2m"),
+                          SP.BaseW, "vm.dd.m2x"),
+              ConstantInt::get(MTy, SiteC2), "vm.dd.m2"),
+          "vm.dd.m2b");
+      MComb = MaskBarrier(B.CreateXor(M1, M2, "vm.dd.mc"), "vm.dd.mcb");
+      Value *R = UnwrapPreRot(M1);
+      OutA = MaskBarrier(B.CreateXor(R, M2, "vm.dd.oa"), "vm.dd.oab");
+    } else if (SplitMode == 2u) {
+      M1 = MaskBarrier(
+          B.CreateXor(B.CreateAdd(TruncOrSame(MaskBase, MTy, "vm.dd.m1t"),
+                                  ConstantInt::get(MTy, SiteC), "vm.dd.m1a"),
+                      SP.GuardW, "vm.dd.m1"),
+          "vm.dd.m1b");
+      M2 = MaskBarrier(
+          B.CreateXor(
+              B.CreateMul(TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.dd.ms"),
+                                      MTy, "vm.dd.mt"),
+                          ConstantInt::get(MTy, SiteOdd), "vm.dd.m2m"),
+              ConstantInt::get(MTy, SiteC2), "vm.dd.m2"),
+          "vm.dd.m2b");
+      Value *M12 = MaskBarrier(B.CreateXor(M1, M2, "vm.dd.m12"), "vm.dd.m12b");
+      Value *R = UnwrapPreRot(M12);
+      OutA = MaskBarrier(B.CreateXor(R, M1, "vm.dd.oa"), "vm.dd.oab");
+    } else {
+      M1 = MaskBarrier(
+          B.CreateAdd(
+              B.CreateMul(B.CreateXor(TruncOrSame(MaskBase, MTy, "vm.dd.m1t"),
+                                      SP.BaseW, "vm.dd.m1x"),
+                          ConstantInt::get(MTy, SiteOdd), "vm.dd.m1m"),
+              ConstantInt::get(MTy, SiteC), "vm.dd.m1"),
+          "vm.dd.m1b");
+      M2 = MaskBarrier(
+          B.CreateXor(B.CreateAdd(TruncOrSame(MaskBase, MTy, "vm.dd.m2t"),
+                                  SP.SaltW, "vm.dd.m2a"),
+                      ConstantInt::get(MTy, SiteC2), "vm.dd.m2"),
+          "vm.dd.m2b");
+      MComb = MaskBarrier(B.CreateXor(M1, M2, "vm.dd.mc"), "vm.dd.mcb");
+      Value *R = UnwrapPreRot(M1);
+      OutA = MaskBarrier(
+          B.CreateNot(B.CreateXor(R, M2, "vm.dd.oax"), "vm.dd.oa"),
+          "vm.dd.oab");
+    }
     Value *SMOrd = SP.SM;
     Value *GuardOrd = SP.GuardW;
     if (CanBarrier) {
@@ -13844,19 +14421,42 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                   SP.BaseW, SP.SaltW, HP, CanBarrier,
                                   nextRandom(ThreadSeed), "vm.dd", nullptr,
                                   nullptr, EpochKey);
-    Value *OutB = MaskBarrier(B.CreateXor(SlotK, OutM, "vm.dd.bx"), "vm.dd.obb");
-    return {OutA, OutB};
+    Value *OutB = nullptr;
+    if (SplitMode == 0u) {
+      OutB = MaskBarrier(B.CreateXor(SlotK, M1, "vm.dd.bx"), "vm.dd.obb");
+    } else if (SplitMode == 1u) {
+      OutB = MaskBarrier(B.CreateXor(SlotK, MComb, "vm.dd.bx"), "vm.dd.obb");
+    } else if (SplitMode == 2u) {
+      OutB = MaskBarrier(B.CreateXor(SlotK, M2, "vm.dd.bx"), "vm.dd.obb");
+    } else {
+      OutB = MaskBarrier(
+          B.CreateNot(B.CreateXor(SlotK, MComb, "vm.dd.bxx"), "vm.dd.bx"),
+          "vm.dd.obb");
+    }
+    return SwapShares ? std::pair<Value *, Value *>{OutB, OutA}
+                      : std::pair<Value *, Value *>{OutA, OutB};
   };
-  // Dispersed caller-side E_inner^{-1}(V1; Index, BNT, EpochKey) completing
-  // split-domain reads from `@__lyra_vm_read_{32,64}` / `@__lyra_vm_read_f_{32,64}`
-  // with per-site SlotStatic splits and =r,0,r zero-coexistence fences.
+  // Dispersed caller-side E_inner^{-1}(V1; Index, BNT, EpochKey, Key22)
+  // completing split-domain reads from `@__lyra_vm_read_{32,64}` /
+  // `@__lyra_vm_read_f_{32,64}` with folded per-register Key22, 4x4 per-site
+  // polymorphic PreRot unwraps + output splits, per-site split EpSh/SlotSh,
+  // SlotStatic splits, and =r,0,r fences.
   auto EmitDomDecodeInnerFromV1 = [&](Type *Ty, Value *Index, Value *Epoch,
-                                      Value *V1Keyed,
-                                      Value *EffKey) -> std::pair<Value *, Value *> {
+                                      Value *V1Keyed, Value *EffKey,
+                                      Value *Key22Override = nullptr)
+      -> std::pair<Value *, Value *> {
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
     uint64_t Mask = VmHelperParams::maskBits(W);
     uint64_t SiteC = (nextRandom(ThreadSeed) | UINT64_C(1)) & Mask;
+    uint64_t SiteC2 = (nextRandom(PolyMaskSeed) | UINT64_C(1)) & Mask;
+    uint64_t SiteOdd = (nextRandom(PolyMaskSeed) | UINT64_C(1)) & Mask;
+    if (SiteOdd == 1u)
+      SiteOdd = 3u & Mask;
+    unsigned SplitMode = static_cast<unsigned>(nextRandom(PolyMaskSeed) % 4u);
+    unsigned RotMode = static_cast<unsigned>(nextRandom(PolyMaskSeed) % 4u);
+    bool SwapShares = (SplitMode == 2u) ||
+                      ((SplitMode == 3u) && ((nextRandom(PolyMaskSeed) & 1u) != 0u));
     Value *MaskBase = CurStepVal ? CurStepVal : RegSaltVal;
     Value *V1 =
         MaskBarrier(B.CreateXor(V1Keyed, EffKey, "vm.rds.v1"), "vm.rds.v1b");
@@ -13868,7 +14468,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         emitVmLoadDomEpochKey(B, DomHist, Ep32, DomMask, HP, "vm.rds.epk");
     VmDomSlotParams SP = emitVmDomInnerParams(
         B, W, Index, Epoch, Base32, BaseW, SaltW, GuardW, DynMulK, DynMulA,
-        DynMulQ, HP, "vm.rds");
+        DynMulQ, HP, "vm.rds", Key22Override, nextRandom(PolyMaskSeed),
+        CanBarrier);
     Value *DInv64 = emitVmLoadDomLane(B, DomCtx, SP.Lane32, /*IsInv=*/true,
                                       DomMask, HP, "vm.rds.di");
     Value *DInv = TruncOrSame(DInv64, MTy, "vm.rds.dit");
@@ -13878,15 +14479,116 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
     Function *FshrFn =
         Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
-    Value *OutM = B.CreateXor(
-        TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.rds.ms"), MTy,
-                    "vm.rds.mt"),
-        ConstantInt::get(MTy, SiteC), "vm.rds.m");
-    Value *OutMRot =
-        B.CreateCall(FshlFn, {OutM, OutM, SP.PreRot}, "vm.rds.mr");
-    Value *TX = B.CreateXor(T, OutMRot, "vm.rds.tx");
-    Value *OutA = MaskBarrier(
-        B.CreateCall(FshrFn, {TX, TX, SP.PreRot}, "vm.rds.oa"), "vm.rds.oab");
+    auto UnwrapPreRot = [&](Value *MaskIn) -> Value * {
+      if (RotMode == 0u) {
+        Value *NegRot =
+            B.CreateSub(ConstantInt::get(MTy, 0), SP.PreRot, "vm.rds.nrot");
+        Value *MRot =
+            B.CreateCall(FshrFn, {MaskIn, MaskIn, NegRot}, "vm.rds.mr");
+        Value *TX = B.CreateXor(T, MRot, "vm.rds.tx");
+        return MaskBarrier(
+            B.CreateCall(FshrFn, {TX, TX, SP.PreRot}, "vm.rds.rr"),
+            "vm.rds.rrb");
+      }
+      if (RotMode == 1u) {
+        Value *Ra = B.CreateOr(
+            B.CreateAnd(
+                B.CreateXor(TruncOrSame(MaskBase, MTy, "vm.rds.rat"),
+                            ConstantInt::get(MTy, SiteC2), "vm.rds.rax"),
+                ConstantInt::get(MTy, W - 1u), "vm.rds.ram"),
+            ConstantInt::get(MTy, 1u), "vm.rds.ra");
+        Value *Rb = B.CreateAnd(B.CreateSub(SP.PreRot, Ra, "vm.rds.rbs"),
+                                ConstantInt::get(MTy, W - 1u), "vm.rds.rb");
+        Value *Tmid = MaskBarrier(B.CreateCall(FshrFn, {T, T, Ra}, "vm.rds.tm"),
+                                  "vm.rds.tmb");
+        Value *MRot = MaskBarrier(
+            B.CreateCall(FshlFn, {MaskIn, MaskIn, Rb}, "vm.rds.mr"),
+            "vm.rds.mrb");
+        Value *TX = B.CreateXor(Tmid, MRot, "vm.rds.tx");
+        return MaskBarrier(B.CreateCall(FshrFn, {TX, TX, Rb}, "vm.rds.rr"),
+                           "vm.rds.rrb");
+      }
+      Value *BAmt =
+          B.CreateSub(ConstantInt::get(MTy, W), SP.PreRot, "vm.rds.ba");
+      Value *MLo = MaskBarrier(B.CreateShl(MaskIn, SP.PreRot, "vm.rds.mlo"),
+                               "vm.rds.mlob");
+      Value *MHi = MaskBarrier(B.CreateLShr(MaskIn, BAmt, "vm.rds.mhi"),
+                               "vm.rds.mhib");
+      Value *MRot =
+          MaskBarrier(B.CreateXor(MLo, MHi, "vm.rds.mr"), "vm.rds.mrb");
+      Value *TX = B.CreateXor(T, MRot, "vm.rds.tx");
+      if (RotMode == 2u) {
+        Value *RLo = MaskBarrier(B.CreateLShr(TX, SP.PreRot, "vm.rds.rlo"),
+                                 "vm.rds.rlob");
+        Value *RHi = MaskBarrier(B.CreateShl(TX, BAmt, "vm.rds.rhi"),
+                                 "vm.rds.rhib");
+        return MaskBarrier(B.CreateXor(RLo, RHi, "vm.rds.rr"), "vm.rds.rrb");
+      }
+      return MaskBarrier(B.CreateCall(FshrFn, {TX, TX, SP.PreRot}, "vm.rds.rr"),
+                         "vm.rds.rrb");
+    };
+    Value *M1 = nullptr;
+    Value *M2 = nullptr;
+    Value *MComb = nullptr;
+    Value *OutA = nullptr;
+    if (SplitMode == 0u) {
+      M1 = B.CreateXor(
+          TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.rds.ms"), MTy,
+                      "vm.rds.mt"),
+          ConstantInt::get(MTy, SiteC), "vm.rds.m");
+      OutA = UnwrapPreRot(M1);
+    } else if (SplitMode == 1u) {
+      M1 = B.CreateXor(
+          TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.rds.ms"), MTy,
+                      "vm.rds.mt"),
+          ConstantInt::get(MTy, SiteC), "vm.rds.m1");
+      M2 = MaskBarrier(
+          B.CreateAdd(
+              B.CreateXor(B.CreateMul(TruncOrSame(MaskBase, MTy, "vm.rds.m2t"),
+                                      ConstantInt::get(MTy, SiteOdd),
+                                      "vm.rds.m2m"),
+                          SP.BaseW, "vm.rds.m2x"),
+              ConstantInt::get(MTy, SiteC2), "vm.rds.m2"),
+          "vm.rds.m2b");
+      MComb = MaskBarrier(B.CreateXor(M1, M2, "vm.rds.mc"), "vm.rds.mcb");
+      Value *R = UnwrapPreRot(M1);
+      OutA = MaskBarrier(B.CreateXor(R, M2, "vm.rds.oa"), "vm.rds.oab");
+    } else if (SplitMode == 2u) {
+      M1 = MaskBarrier(
+          B.CreateXor(B.CreateAdd(TruncOrSame(MaskBase, MTy, "vm.rds.m1t"),
+                                  ConstantInt::get(MTy, SiteC), "vm.rds.m1a"),
+                      SP.GuardW, "vm.rds.m1"),
+          "vm.rds.m1b");
+      M2 = MaskBarrier(
+          B.CreateXor(
+              B.CreateMul(TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.rds.ms"),
+                                      MTy, "vm.rds.mt"),
+                          ConstantInt::get(MTy, SiteOdd), "vm.rds.m2m"),
+              ConstantInt::get(MTy, SiteC2), "vm.rds.m2"),
+          "vm.rds.m2b");
+      Value *M12 =
+          MaskBarrier(B.CreateXor(M1, M2, "vm.rds.m12"), "vm.rds.m12b");
+      Value *R = UnwrapPreRot(M12);
+      OutA = MaskBarrier(B.CreateXor(R, M1, "vm.rds.oa"), "vm.rds.oab");
+    } else {
+      M1 = MaskBarrier(
+          B.CreateAdd(
+              B.CreateMul(B.CreateXor(TruncOrSame(MaskBase, MTy, "vm.rds.m1t"),
+                                      SP.BaseW, "vm.rds.m1x"),
+                          ConstantInt::get(MTy, SiteOdd), "vm.rds.m1m"),
+              ConstantInt::get(MTy, SiteC), "vm.rds.m1"),
+          "vm.rds.m1b");
+      M2 = MaskBarrier(
+          B.CreateXor(B.CreateAdd(TruncOrSame(MaskBase, MTy, "vm.rds.m2t"),
+                                  SP.SaltW, "vm.rds.m2a"),
+                      ConstantInt::get(MTy, SiteC2), "vm.rds.m2"),
+          "vm.rds.m2b");
+      MComb = MaskBarrier(B.CreateXor(M1, M2, "vm.rds.mc"), "vm.rds.mcb");
+      Value *R = UnwrapPreRot(M1);
+      OutA = MaskBarrier(
+          B.CreateNot(B.CreateXor(R, M2, "vm.rds.oax"), "vm.rds.oa"),
+          "vm.rds.oab");
+    }
     Value *SMOrd = SP.SM;
     Value *GuardOrd = SP.GuardW;
     if (CanBarrier) {
@@ -13907,25 +14609,44 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                   SP.BaseW, SP.SaltW, HP, CanBarrier,
                                   nextRandom(ThreadSeed), "vm.rds",
                                   /*PreDynMulA=*/nullptr, DynMulQ, EpochKey);
-    Value *OutB = MaskBarrier(B.CreateXor(SlotK, OutM, "vm.rds.bx"), "vm.rds.obb");
-    return {OutA, OutB};
+    Value *OutB = nullptr;
+    if (SplitMode == 0u) {
+      OutB = MaskBarrier(B.CreateXor(SlotK, M1, "vm.rds.bx"), "vm.rds.obb");
+    } else if (SplitMode == 1u) {
+      OutB = MaskBarrier(B.CreateXor(SlotK, MComb, "vm.rds.bx"), "vm.rds.obb");
+    } else if (SplitMode == 2u) {
+      OutB = MaskBarrier(B.CreateXor(SlotK, M2, "vm.rds.bx"), "vm.rds.obb");
+    } else {
+      OutB = MaskBarrier(
+          B.CreateNot(B.CreateXor(SlotK, MComb, "vm.rds.bxx"), "vm.rds.bx"),
+          "vm.rds.obb");
+    }
+    return SwapShares ? std::pair<Value *, Value *>{OutB, OutA}
+                      : std::pair<Value *, Value *>{OutA, OutB};
   };
-  // Dispersed caller-side E_inner(ShareA ^ ShareB; Index, BNT, EpochKey) ->
-  // masked V1 shares for `@__lyra_vm_write_{32,64}` so shared write helpers
-  // only observe degree-2 ciphertext V1 and apply E_outer(V1) -> Y.
+  // Dispersed caller-side E_inner(ShareA ^ ShareB; Index, BNT, EpochKey, Key22)
+  // -> masked V1 shares for `@__lyra_vm_write_{32,64}` so shared write helpers
+  // only observe CleanIdx and degree-2 ciphertext V1 and apply E_outer(V1) -> Y.
   auto EmitDomEncodeInnerToV1Shares =
       [&](Type *Ty, Value *Index, Value *Epoch, Value *EpochKey, Value *ShareA,
-          Value *ShareB) -> std::pair<Value *, Value *> {
+          Value *ShareB,
+          const std::function<Value *(Value *)> &DeferredShareB = {})
+      -> std::pair<Value *, Value *> {
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
     uint64_t Mask = VmHelperParams::maskBits(W);
     uint64_t SiteC = (nextRandom(ThreadSeed) | UINT64_C(1)) & Mask;
+    uint64_t SiteC2 = (nextRandom(PolyMaskSeed) | UINT64_C(1)) & Mask;
+    uint64_t SiteOdd = (nextRandom(PolyMaskSeed) | UINT64_C(1)) & Mask;
+    if (SiteOdd == 1u)
+      SiteOdd = 3u & Mask;
+    unsigned EncMode = static_cast<unsigned>(nextRandom(PolyMaskSeed) % 4u);
     Value *MaskBase = CurStepVal ? CurStepVal : RegSaltVal;
     auto [DomMask, DomSalt, Base32, BaseW, SaltW, GuardW, DynMulK, DynMulA,
           DynMulQ] = GetDomWidthScalars(W);
     VmDomSlotParams SP = emitVmDomInnerParams(
         B, W, Index, Epoch, Base32, BaseW, SaltW, GuardW, DynMulK, DynMulA,
-        DynMulQ, HP, "vm.wds");
+        DynMulQ, HP, "vm.wds", nullptr, nextRandom(PolyMaskSeed), CanBarrier);
     Value *SlotK = emitVmDomSlotK(B, W, SP.SM, SP.CleanIdxW, SP.GuardW,
                                   SP.BaseW, SP.SaltW, HP, CanBarrier,
                                   nextRandom(ThreadSeed), "vm.wds", DynMulA,
@@ -13935,24 +14656,94 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *D = TruncOrSame(D64, MTy, "vm.wds.dt");
     Function *FshlFn =
         Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshl, {MTy});
-    Value *TA =
-        MaskBarrier(B.CreateXor(ShareA, SlotK, "vm.wds.ta"), "vm.wds.tab");
-    Value *RA = MaskBarrier(
-        B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.wds.ra"), "vm.wds.rab");
-    Value *ShareBOrd = ShareB;
-    if (CanBarrier) {
+    auto OrderShareB = [&](Value *Dep) -> Value * {
+      if (DeferredShareB)
+        return DeferredShareB(Dep);
+      if (!CanBarrier)
+        return ShareB;
       FunctionType *OrdTy = FunctionType::get(MTy, {MTy, MTy}, false);
       InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
-      CallInst *CI = B.CreateCall(OrdAsm, {ShareB, RA}, "vm.wds.ord");
+      CallInst *CI = B.CreateCall(OrdAsm, {ShareB, Dep}, "vm.wds.ord");
       CI->setDoesNotThrow();
       CI->addFnAttr(Attribute::WillReturn);
       CI->setMemoryEffects(MemoryEffects::none());
-      ShareBOrd = CI;
+      return CI;
+    };
+    Value *T = nullptr;
+    if (EncMode == 0u) {
+      Value *TA =
+          MaskBarrier(B.CreateXor(ShareA, SlotK, "vm.wds.ta"), "vm.wds.tab");
+      Value *RA = MaskBarrier(
+          B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.wds.ra"), "vm.wds.rab");
+      Value *ShareBOrd = OrderShareB(RA);
+      Value *RB = MaskBarrier(
+          B.CreateCall(FshlFn, {ShareBOrd, ShareBOrd, SP.PreRot}, "vm.wds.rb"),
+          "vm.wds.rbb");
+      T = MaskBarrier(B.CreateXor(RA, RB, "vm.wds.t"), "vm.wds.tb");
+    } else if (EncMode == 1u) {
+      Value *EMBase = TruncOrSame(B.CreateXor(MaskBase, DomSalt, "vm.wds.ems"),
+                                  MTy, "vm.wds.emt");
+      Value *EM = MaskBarrier(
+          B.CreateXor(B.CreateMul(EMBase, ConstantInt::get(MTy, SiteOdd),
+                                  "vm.wds.emm"),
+                      ConstantInt::get(MTy, SiteC2), "vm.wds.em"),
+          "vm.wds.emb");
+      Value *TA0 =
+          MaskBarrier(B.CreateXor(ShareA, EM, "vm.wds.ta0"), "vm.wds.ta0b");
+      Value *TA =
+          MaskBarrier(B.CreateXor(TA0, SlotK, "vm.wds.ta"), "vm.wds.tab");
+      Value *RA = MaskBarrier(
+          B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.wds.ra"), "vm.wds.rab");
+      Value *ShareBOrd = OrderShareB(RA);
+      Value *TB =
+          MaskBarrier(B.CreateXor(ShareBOrd, EM, "vm.wds.tb0"), "vm.wds.tb0b");
+      Value *RB = MaskBarrier(
+          B.CreateCall(FshlFn, {TB, TB, SP.PreRot}, "vm.wds.rb"), "vm.wds.rbb");
+      T = MaskBarrier(B.CreateXor(RA, RB, "vm.wds.t"), "vm.wds.tb");
+    } else if (EncMode == 2u) {
+      Value *EM = MaskBarrier(
+          B.CreateXor(B.CreateAdd(TruncOrSame(MaskBase, MTy, "vm.wds.em2t"),
+                                  ConstantInt::get(MTy, SiteC2), "vm.wds.em2a"),
+                      SP.GuardW, "vm.wds.em2"),
+          "vm.wds.em2b");
+      Value *TA = MaskBarrier(
+          B.CreateNot(B.CreateXor(ShareA, EM, "vm.wds.ta2x"), "vm.wds.ta2n"),
+          "vm.wds.tab");
+      Value *RA0 = MaskBarrier(
+          B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.wds.ra0"),
+          "vm.wds.ra0b");
+      Value *SKR = MaskBarrier(
+          B.CreateCall(FshlFn, {SlotK, SlotK, SP.PreRot}, "vm.wds.skr"),
+          "vm.wds.skrb");
+      Value *RA = MaskBarrier(B.CreateXor(RA0, SKR, "vm.wds.ra"), "vm.wds.rab");
+      Value *ShareBOrd = OrderShareB(RA);
+      Value *TB = MaskBarrier(
+          B.CreateNot(B.CreateXor(ShareBOrd, EM, "vm.wds.tb2x"), "vm.wds.tb2n"),
+          "vm.wds.tb2b");
+      Value *RB = MaskBarrier(
+          B.CreateCall(FshlFn, {TB, TB, SP.PreRot}, "vm.wds.rb"), "vm.wds.rbb");
+      T = MaskBarrier(B.CreateXor(RA, RB, "vm.wds.t"), "vm.wds.tb");
+    } else {
+      Value *EM = MaskBarrier(
+          B.CreateAdd(
+              B.CreateMul(B.CreateXor(TruncOrSame(MaskBase, MTy, "vm.wds.em3t"),
+                                      SP.BaseW, "vm.wds.em3x"),
+                          ConstantInt::get(MTy, SiteOdd), "vm.wds.em3m"),
+              ConstantInt::get(MTy, SiteC2), "vm.wds.em3"),
+          "vm.wds.em3b");
+      Value *SK1 =
+          MaskBarrier(B.CreateXor(SlotK, EM, "vm.wds.sk1"), "vm.wds.sk1b");
+      Value *TA =
+          MaskBarrier(B.CreateXor(ShareA, SK1, "vm.wds.ta"), "vm.wds.tab");
+      Value *RA = MaskBarrier(
+          B.CreateCall(FshlFn, {TA, TA, SP.PreRot}, "vm.wds.ra"), "vm.wds.rab");
+      Value *ShareBOrd = OrderShareB(RA);
+      Value *TB =
+          MaskBarrier(B.CreateXor(ShareBOrd, EM, "vm.wds.tb3"), "vm.wds.tb3b");
+      Value *RB = MaskBarrier(
+          B.CreateCall(FshlFn, {TB, TB, SP.PreRot}, "vm.wds.rb"), "vm.wds.rbb");
+      T = MaskBarrier(B.CreateXor(RA, RB, "vm.wds.t"), "vm.wds.tb");
     }
-    Value *RB = MaskBarrier(
-        B.CreateCall(FshlFn, {ShareBOrd, ShareBOrd, SP.PreRot}, "vm.wds.rb"),
-        "vm.wds.rbb");
-    Value *T = MaskBarrier(B.CreateXor(RA, RB, "vm.wds.t"), "vm.wds.tb");
     Value *V1 = emitVmDomForwardInner(B, W, T, D, EpochKey, SP, FnDomVariant,
                                       HP, "vm.wds");
     Value *OutM = B.CreateXor(
@@ -13962,12 +14753,28 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *OutA = MaskBarrier(B.CreateXor(V1, OutM, "vm.wds.oa"), "vm.wds.oab");
     return {OutA, OutM};
   };
-  auto ReadAff = [&](Type *Ty,
-                     Value *Index) -> std::pair<Value *, Value *> {
+  auto ReadAffRaw = [&](Type *Ty, Value *Index,
+                        Value *TagErr32 = nullptr,
+                        Value *Key22Override = nullptr)
+      -> std::pair<Value *, Value *> {
     unsigned N = PoolIndex(Ty);
     IntegerType *MTy = MaskIntTy(Ty);
     unsigned W = MTy->getBitWidth();
     bool Wide = W > 32;
+    Value *CleanIdx = IsDomPoolType(Ty)
+                          ? B.CreateAnd(Index, B.getInt32(0x3ffu), "vm.vr.ci")
+                          : Index;
+    auto ComputeTagPoison = [&](Value *Err32) -> Value * {
+      Value *Poison32 =
+          B.CreateMul(Err32, B.getInt32(HP.OpTagErrMul), "vm.rf.pe");
+      if (W > 32) {
+        uint64_t Mix64 = (static_cast<uint64_t>(HP.OpTagFieldMul) << 32u) |
+                         static_cast<uint64_t>(HP.OpTagMixMul);
+        return B.CreateMul(B.CreateZExt(Poison32, MTy, "vm.rf.pez"),
+                           ConstantInt::get(MTy, Mix64), "vm.rf.pew");
+      }
+      return TruncOrSame(Poison32, MTy, "vm.rf.pew");
+    };
     // Keep the first masked read inline so every virtualized function retains
     // inline register-unblinding IR, and route subsequent 8/16/32/64-bit reads
     // through 6 polymorphic permuted-arg `@__lyra_vm_read_{W}[_v{0..5}]`
@@ -13991,7 +14798,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *BaseK32 = (P.EnableKeyedBytecode && BaseKeyVal)
                            ? EffBaseKey()
                            : ConstantInt::get(I32, 0);
-      Value *IdxN = Wide ? B.CreateZExt(Index, I64, "vm.tk.ix") : Index;
+      Value *IdxN = Wide ? B.CreateZExt(CleanIdx, I64, "vm.tk.ix") : CleanIdx;
       Value *TKeyN = B.CreateXor(
           B.CreateAdd(
               B.CreateMul(
@@ -14002,8 +14809,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               ConstantInt::get(SaltN->getType(), SiteNonce), "vm.tk.ia"),
           SaltN, "vm.tk.ix2");
       Value *TKey = TruncOrSame(TKeyN, MTy, "vm.tk.t");
+      Value *CheckedTKey =
+          TagErr32 ? B.CreateXor(TKey, ComputeTagPoison(TagErr32), "vm.rf.tkc")
+                   : TKey;
       CallInst *Res = B.CreateCall(
-          ReadFn, permuteVmReadArgs(Variant, GetPoolCtx(N), Index, TKey),
+          ReadFn,
+          permuteVmReadArgs(Variant, GetPoolCtx(N), CleanIdx, CheckedTKey),
           "vm.rd");
       Res->setCallingConv(CallingConv::Fast);
       Value *EffKey =
@@ -14012,17 +14823,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           B, M, B.CreateExtractValue(Res, {0}, "vm.rd.o0"),
           B.CreateExtractValue(Res, {1}, "vm.rd.o1"), EffKey, W, Variant, HP);
       // Split-domain: `@__lyra_vm_read_{32,64}` ran E_outer^{-1}(Y) -> V1 and
-      // returned twisted `(V1 ^ EffKey, BNT)`. Complete E_inner^{-1}(V1) inline.
+      // returned twisted `(V1 ^ EffKey, BNT)`. Complete E_inner^{-1}(V1) inline
+      // with full `Index` (carrying Key22) and optional 1-of-1 `Key22Override`.
       if (IsDomPoolType(Ty))
         return EmitDomDecodeInnerFromV1(Ty, Index, Raw.second, Raw.first,
-                                        EffKey);
+                                        EffKey, Key22Override);
       return Raw;
     }
     EmittedInlineRead = true;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
-    Value *SIdx = StorageIndexFromIndex32(N, Index);
+    Value *SIdx = StorageIndexFromIndex32(N, CleanIdx);
     Value *X = B.CreateLoad(MTy, Address(Ty, SIdx), "vm.value");
-    Value *SlotKey = ComputeSlotKey(Wide, Index);
+    Value *SlotKey = ComputeSlotKey(Wide, CleanIdx);
     Value *Key32 = TruncOrSame(SlotKey, I32, "vm.perm.k32");
     Value *RawB = B.CreateLoad(
         NTy, NonceAddressAt(N, NonceIndexFromKey32(N, Key32)), "vm.rm.rb");
@@ -14057,9 +14869,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Intrinsic::getOrInsertDeclaration(&M, Intrinsic::fshr, {MTy});
       V = B.CreateCall(FshrFn, {V, V, Rot}, "vm.rm.rdec");
     }
+    if (TagErr32)
+      V = B.CreateXor(V, ComputeTagPoison(TagErr32), "vm.rf.tkc");
     if (IsDomPoolType(Ty))
-      return EmitDomDecodeBool(Ty, Index, BNT, V, XorM);
+      return EmitDomDecodeBool(Ty, Index, BNT, V, XorM, Key22Override);
     return {V, XorM};
+  };
+  auto ReadAff = [&](Type *Ty, Value *Index,
+                     Value *TagErr32 = nullptr) -> std::pair<Value *, Value *> {
+    return ReadAffRaw(Ty, Index, TagErr32);
   };
   // Allocates a fresh rolling offset BNT coupled to register-resident StepPhi,
   // per-slot SlotKey, and current dispatch PcKey; NonceStorage is committed in
@@ -14460,6 +15278,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     uint64_t InvOddMul = 1;
     unsigned RotA = 1;
     unsigned RotB = 1;
+    uint32_t IdxXor32 = 0u;
   };
   struct AddCommitLane {
     BasicBlock *AddBB = nullptr;
@@ -14476,6 +15295,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     uint64_t MulW = 2;
     uint64_t BiasU = 0;
     uint64_t BiasW = 0;
+    uint32_t IdxXor32 = 0u;
   };
   struct CommitTarget {
     std::array<BoolCommitLane, kMaxBoolCommitLanes> BoolLanes;
@@ -14487,9 +15307,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   unsigned PendingCommitInstEst = 0;
   const uint64_t MaxCommitBudgetLimit =
       P.IsSharedEngine
-          ? UINT64_C(24000)
+          ? UINT64_C(64000)
           : (UseThreadedDispatch
-                 ? UINT64_C(16000)
+                 ? UINT64_C(36000)
                  : (UseRegMask ? UINT64_C(6600) : UINT64_C(3300)));
   auto InitBoolLaneParams = [&](BoolCommitLane &Lane, unsigned LaneIdx,
                                 unsigned W) {
@@ -14510,6 +15330,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Lane.InvOddMul = CommitModInvOdd(Lane.OddMul, W);
     Lane.RotA = CommitRotAmt(W);
     Lane.RotB = CommitRotAmt(W);
+    Lane.IdxXor32 =
+        static_cast<uint32_t>(nextRandom(CommitLaneSeed) | UINT64_C(1));
   };
   auto InitAddLaneParams = [&](AddCommitLane &ALane, unsigned W) {
     if (ALane.PolyInit)
@@ -14523,6 +15345,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       ALane.MulW = UINT64_C(2) & Mask;
     ALane.BiasU = (nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask;
     ALane.BiasW = (nextRandom(CommitLaneSeed) | UINT64_C(1)) & Mask;
+    ALane.IdxXor32 =
+        static_cast<uint32_t>(nextRandom(CommitLaneSeed) | UINT64_C(1));
   };
   auto CommitBlind = [&](Type *Ty, Value *Idx, Value *PreIdxMul = nullptr,
                          Value *PreCM64 = nullptr) -> Value * {
@@ -14566,7 +15390,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             EmitDomEncodeBool(Ty, Index, W.BNT, W.EpochKey, ShareA, ShareB);
       Value *EncV = B.CreateXor(
           B.CreateXor(ShareA, W.BW, "vm.cm.sa"), ShareB, "vm.cm.enc");
-      FinishWriteX(Ty, Index, EncV, W.BiasedBNT, W.CurStep,
+      Value *FinishIdx =
+          IsDomPoolType(Ty)
+              ? B.CreateAnd(Index, B.getInt32(0x3ffu), "vm.cm.ci")
+              : Index;
+      FinishWriteX(Ty, FinishIdx, EncV, W.BiasedBNT, W.CurStep,
                    /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot);
       Value *Next = FallthroughNextFn();
       if (UsePc && OverridePc)
@@ -14592,12 +15420,24 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         LaneCap = 3;
       }
     }
-    unsigned LaneIdx = (LaneCap > 1) ? (CT.NextBoolLane++ % LaneCap) : 0u;
+    unsigned LaneIdx = 0u;
+    if (LaneCap >= 3) {
+      // Keep hot-loop writers on dedicated inline Lane 0 so they never taint
+      // cold Lanes 1..LaneCap-1 with HasLoopWriter=true and suppress outlined
+      // zero-coexistence commits (`vm.cm.oob` / `@__lyra_vm_write_*`).
+      LaneIdx = CurrentHandlerInLoop
+                    ? 0u
+                    : (1u + (CT.NextBoolLane++ % (LaneCap - 1u)));
+    } else if (LaneCap > 1) {
+      LaneIdx = CT.NextBoolLane++ % LaneCap;
+    }
     if (LaneIdx > 0 && !CT.BoolLanes[LaneIdx].BB) {
       unsigned EstAdd = CurrentHandlerInLoop ? 95u : 50u;
       if (T.getInstructionCount() + PendingCommitInstEst + EstAdd >=
           MaxCommitBudgetLimit)
-        LaneIdx = 0u;
+        LaneIdx = (LaneCap >= 3 && !CurrentHandlerInLoop && CT.BoolLanes[1].BB)
+                      ? 1u
+                      : 0u;
     }
     BoolCommitLane &Lane = CT.BoolLanes[LaneIdx];
     InitBoolLaneParams(Lane, LaneIdx, W);
@@ -14627,7 +15467,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     Value *InA = ShareA;
     Value *InB = ShareB;
-    if (Value *CB = PreCB ? PreCB : CommitBlind(Ty, Index)) {
+    Value *CM64 = GetCommitMask64();
+    if (Value *CB = PreCB ? PreCB : CommitBlind(Ty, Index, nullptr, CM64)) {
       if (!FullPoly) {
         InA = B.CreateXor(ShareA, CB, "vm.cb.a");
       } else {
@@ -14681,8 +15522,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         }
       }
     }
+    Value *EncIdx = Index;
+    if (CM64) {
+      Value *IdxMask = B.CreateXor(B.CreateTrunc(CM64, I32, "vm.cb.cm32"),
+                                   ConstantInt::get(I32, Lane.IdxXor32),
+                                   "vm.cb.ixm");
+      EncIdx = B.CreateXor(Index, IdxMask, "vm.cb.eidx");
+    }
     BasicBlock *FromBB = B.GetInsertBlock();
-    Lane.IdxPhi->addIncoming(Index, FromBB);
+    Lane.IdxPhi->addIncoming(EncIdx, FromBB);
     Lane.APhi->addIncoming(InA, FromBB);
     Lane.BPhi->addIncoming(InB, FromBB);
     Lane.StepPhi->addIncoming(CurStepVal, FromBB);
@@ -14753,7 +15601,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     Value *InU = ShareU;
     Value *InW = ShareW;
-    if (Value *CB = CommitBlind(Ty, Index)) {
+    Value *CM64 = GetCommitMask64();
+    if (Value *CB = CommitBlind(Ty, Index, nullptr, CM64)) {
       Value *KU = B.CreateAdd(
           B.CreateMul(CB, ConstantInt::get(Ty, ALane.MulU), "vm.cba.mu"),
           ConstantInt::get(Ty, ALane.BiasU), "vm.cba.ku");
@@ -14763,8 +15612,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       InU = B.CreateAdd(ShareU, KU, "vm.cba.u");
       InW = B.CreateAdd(ShareW, KW, "vm.cba.w");
     }
+    Value *EncIdx = Index;
+    if (CM64) {
+      Value *IdxMask = B.CreateXor(B.CreateTrunc(CM64, I32, "vm.cba.cm32"),
+                                   ConstantInt::get(I32, ALane.IdxXor32),
+                                   "vm.cba.ixm");
+      EncIdx = B.CreateXor(Index, IdxMask, "vm.cba.eidx");
+    }
     BasicBlock *FromBB = B.GetInsertBlock();
-    ALane.AddIdxPhi->addIncoming(Index, FromBB);
+    ALane.AddIdxPhi->addIncoming(EncIdx, FromBB);
     ALane.AddUPhi->addIncoming(InU, FromBB);
     ALane.AddWPhi->addIncoming(InW, FromBB);
     ALane.AddStepPhi->addIncoming(CurStepVal, FromBB);
@@ -14806,6 +15662,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *SendA = ShareA;
     Value *SendB = ShareB;
     Value *SendInitMix = InitMix;
+    Value *WriteIdx = Index;
     if (IsDomPoolType(Ty)) {
       IntegerType *NTy = W > 32 ? I64 : cast<IntegerType>(I32);
       Value *Epoch0Key = GetDomEpoch0Key();
@@ -14816,17 +15673,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           (W > 32) ? BNT : B.CreateZExt(BNT, I64, "vm.wds.im64");
       std::tie(SendA, SendB) = EmitDomEncodeInnerToV1Shares(
           Ty, Index, BNT, Epoch0Key, ShareA, ShareB);
+      WriteIdx = B.CreateAnd(Index, B.getInt32(0x3ffu), "vm.wi.ci");
     }
     Value *SaltN =
         LoadRCtxKey(W > 32, 4, W > 32 ? RegSaltVal : RegSalt32, "vm.wi.rs");
     Value *WTKey =
-        emitVmWriteTransportKey(B, W, Variant, Index, SendInitMix, SaltN, HP);
+        emitVmWriteTransportKey(B, W, Variant, WriteIdx, SendInitMix, SaltN, HP);
     auto [EncA, EncB] = emitVmWriteEncodeShares(B, M, W, Variant, SendA,
                                                 SendB, WTKey, HP, "vm.wi");
     Value *TagIn = TagAccInOut ? *TagAccInOut : CurTagVal;
     CallInst *Res = B.CreateCall(
         WriteFn,
-        {GetPoolCtx(N), Index, EncA, EncB, SendInitMix, CurStepVal, TagIn,
+        {GetPoolCtx(N), WriteIdx, EncA, EncB, SendInitMix, CurStepVal, TagIn,
          B.getInt1(false)},
         "vm.wr");
     Res->setCallingConv(CallingConv::Fast);
@@ -14837,8 +15695,10 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       CurTagVal = NextTag;
     return true;
   };
-  auto OutlinedWriteShares = [&](Type *Ty, Value *Index, Value *ShareA,
-                                 Value *ShareB, bool AllowInLoop = false) -> bool {
+  auto OutlinedWriteShares =
+      [&](Type *Ty, Value *Index, Value *ShareA, Value *ShareB,
+          bool AllowInLoop = false,
+          const std::function<Value *(Value *)> &DeferredShareB = {}) -> bool {
     if (InlineAllVRegAccess || !ReadCtxInitAnchor ||
         (!AllowInLoop && CurrentHandlerInLoop) || !IsMaskedPoolType(Ty))
       return false;
@@ -14860,6 +15720,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     Value *SendPcMix = PcMix;
     Value *SendA = ShareA;
     Value *SendB = ShareB;
+    Value *WriteIdx = Index;
+    std::function<Value *(Value *)> WriteDeferredB = DeferredShareB;
     if (IsDomPoolType(Ty)) {
       const bool Wide = W > 32;
       IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
@@ -14870,22 +15732,24 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                     SlotKey, "vm.wds.ss2");
       Value *RawBNT = B.CreateAdd(
           StepSlot, TruncOrSame(PcMix, NTy, "vm.wds.bntin"), "vm.wds.bnt0");
-      Value *BNT = emitVmDomStampBNT(B, RawBNT, Index, CachedDomGuard, Ep32,
+      Value *BNT = emitVmDomStampBNT(B, RawBNT, CleanIdx, CachedDomGuard, Ep32,
                                      FnDomVariant, HP, "vm.wds");
       Value *AdjPcMixN = B.CreateSub(BNT, StepSlot, "vm.wds.apcn");
       SendPcMix = Wide ? AdjPcMixN : B.CreateZExt(AdjPcMixN, I64, "vm.wds.apc");
       std::tie(SendA, SendB) = EmitDomEncodeInnerToV1Shares(
-          Ty, Index, BNT, EpochKey, ShareA, ShareB);
+          Ty, Index, BNT, EpochKey, ShareA, ShareB, DeferredShareB);
+      WriteIdx = CleanIdx;
+      WriteDeferredB = {};
     }
     Value *SaltN =
         LoadRCtxKey(W > 32, 4, W > 32 ? RegSaltVal : RegSalt32, "vm.wr.rs");
     Value *WTKey =
-        emitVmWriteTransportKey(B, W, Variant, Index, SendPcMix, SaltN, HP);
-    auto [EncA, EncB] = emitVmWriteEncodeShares(B, M, W, Variant, SendA,
-                                                SendB, WTKey, HP, "vm.wr");
+        emitVmWriteTransportKey(B, W, Variant, WriteIdx, SendPcMix, SaltN, HP);
+    auto [EncA, EncB] = emitVmWriteEncodeShares(
+        B, M, W, Variant, SendA, SendB, WTKey, HP, "vm.wr", WriteDeferredB);
     CallInst *Res = B.CreateCall(
         WriteFn,
-        {GetPoolCtx(N), Index, EncA, EncB, SendPcMix, CurStepVal, CurTagVal,
+        {GetPoolCtx(N), WriteIdx, EncA, EncB, SendPcMix, CurStepVal, CurTagVal,
          B.getInt1(true)},
         "vm.wr");
     Res->setCallingConv(CallingConv::Fast);
@@ -14918,8 +15782,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             EmitDomEncodeBool(Ty, Index, W.BNT, W.EpochKey, ShareA, ShareB);
       Value *V = B.CreateXor(B.CreateXor(ShareA, W.BW, "vm.reg.e1"), ShareB,
                              "vm.reg.enc");
-      FinishWriteX(Ty, Index, V, W.BiasedBNT, W.CurStep, /*AdvanceStep=*/false,
-                   W.SlotKey, W.AddM, nullptr, W.Rot);
+      Value *FinishIdx =
+          IsDomPoolType(Ty)
+              ? B.CreateAnd(Index, B.getInt32(0x3ffu), "vm.reg.ci")
+              : Index;
+      FinishWriteX(Ty, FinishIdx, V, W.BiasedBNT, W.CurStep,
+                   /*AdvanceStep=*/false, W.SlotKey, W.AddM, nullptr, W.Rot);
       return;
     }
     Value *PreM = TruncOrSame(GetPcMix64(), MTy, "vm.reg.pm");
@@ -14934,7 +15802,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           EmitDomEncodeBool(Ty, Index, W.BNT, W.EpochKey, ShareA, ShareB);
     Value *V = B.CreateXor(B.CreateXor(ShareA, W.BW, "vm.reg.e1"), ShareB,
                            "vm.reg.enc");
-    FinishWriteX(Ty, Index, V, W.BiasedBNT, W.CurStep, /*AdvanceStep=*/true,
+    Value *FinishIdx =
+        IsDomPoolType(Ty)
+            ? B.CreateAnd(Index, B.getInt32(0x3ffu), "vm.reg.ci")
+            : Index;
+    FinishWriteX(Ty, FinishIdx, V, W.BiasedBNT, W.CurStep, /*AdvanceStep=*/true,
                  W.SlotKey, W.AddM, nullptr, W.Rot);
   };
   auto WriteReg = [&](Type *Ty, Value *Index, Value *Val) -> bool {
@@ -14992,19 +15864,43 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     auto *ITy = cast<IntegerType>(MV.A->getType());
     if (ITy->getBitWidth() == 1)
       return {MV.A, MV.B, true};
+    Value *VF = B.CreateFreeze(MV.A, "vm.b2a.vf");
+    Value *BF = B.CreateFreeze(MV.B, "vm.b2a.bf");
+    if (UseThreadedDispatch) {
+      // Target O v4: Zero-coexistence polymorphic Goubin (CHES 2001) B2A:
+      //   Psi(A, r) = (A ^ r) - r is affine over GF(2) in r, so:
+      //     x - B = (A ^ B) - B = A ^ ((A ^ G) - G) ^ ((A ^ (B ^ G)) - (B ^ G))
+      // Completely eliminates `or VF, BF` / `and VF, BF` where `op1 ^ op2 == x`
+      // leaked plaintext operands on every masked add/sub/mul/xor.
+      Value *G = MaskBarrier(NextDynMask(MaskState, ITy), "vm.b2a.gb");
+      Value *R = NextDynMask(MaskState, ITy);
+      unsigned Mode = static_cast<unsigned>(nextRandom(PolyMaskSeed) % 3u);
+      Value *ASh = VF;
+      Value *BSh = BF;
+      if (Mode == 1u) {
+        ASh = BF;
+        BSh = VF;
+      } else if (Mode == 2u) {
+        ASh = MaskBarrier(B.CreateNot(VF, "vm.b2a.nv"), "vm.b2a.nvb");
+        BSh = MaskBarrier(B.CreateNot(BF, "vm.b2a.nb"), "vm.b2a.nbb");
+      }
+      Value *T0 = MaskBarrier(B.CreateXor(ASh, G, "vm.b2a.t0"), "vm.b2a.t0b");
+      Value *T1 = MaskBarrier(B.CreateSub(T0, G, "vm.b2a.t1"), "vm.b2a.t1b");
+      Value *T2 = MaskBarrier(B.CreateXor(T1, ASh, "vm.b2a.t2"), "vm.b2a.t2b");
+      Value *G2 = MaskBarrier(B.CreateXor(BSh, G, "vm.b2a.g2"), "vm.b2a.g2b");
+      Value *S0 = MaskBarrier(B.CreateXor(ASh, G2, "vm.b2a.s0"), "vm.b2a.s0b");
+      Value *S1 = MaskBarrier(B.CreateSub(S0, G2, "vm.b2a.s1"), "vm.b2a.s1b");
+      Value *U0 = MaskBarrier(B.CreateXor(S1, T2, "vm.b2a.u0"), "vm.b2a.u0b");
+      Value *U = B.CreateAdd(U0, R, "vm.b2a.u");
+      Value *W = B.CreateSub(BSh, R, "vm.b2a.w");
+      return {U, W, true};
+    }
     // Non-Goubin B2A using (a ^ b) == (a | b) - (a & b):
     //   U = (a | b),  W = -(a & b)  =>  U + W == a ^ b (mod 2^W)
     // Eliminates the textbook `and; sub lsl #1` signature in handlers.
-    Value *VF = B.CreateFreeze(MV.A, "vm.b2a.vf");
-    Value *BF = B.CreateFreeze(MV.B, "vm.b2a.bf");
     Value *U = B.CreateOr(VF, BF, "vm.b2a.u");
     Value *W = B.CreateSub(ConstantInt::get(ITy, 0),
                            B.CreateAnd(VF, BF, "vm.b2a.and"), "vm.b2a.w");
-    if (UseThreadedDispatch) {
-      Value *R = NextDynMask(MaskState, ITy);
-      U = B.CreateAdd(U, R, "vm.b2a.ur");
-      W = B.CreateSub(W, R, "vm.b2a.wr");
-    }
     return {U, W, true};
   };
   auto ToBoolWithMask = [&](MaskedVal MV, Value *MOut, bool Unroll = false,
@@ -15044,28 +15940,62 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                       "vm.a2b.ks1"),
           GetPcMix64(), "vm.a2b.k64");
       Value *TKey = TruncOrSame(K64, ITy, "vm.a2b.tk");
-      // K-Blinded Carry-Generate caller transport: re-share with BiasU and
-      // XOR-blind both halves by KMask so neither U nor W (nor U+W == x) ever
-      // materializes at the helper boundary or inside @__lyra_vm_a2b_*.
-      Value *KMask = B.CreateMul(
-          TKey, ConstantInt::get(ITy, HP.a2bMulA(Variant, Bits)), "vm.a2b.kmk");
-      Value *BiasU = B.CreateMul(
-          TKey, ConstantInt::get(ITy, HP.a2bMulB(Variant, Bits)), "vm.a2b.bu");
-      Value *UIn =
-          B.CreateXor(B.CreateAdd(MV.A, BiasU, "vm.a2b.ub"), KMask, "vm.a2b.uin");
-      Value *WIn =
-          B.CreateXor(B.CreateSub(MV.B, BiasU, "vm.a2b.wb"), KMask, "vm.a2b.win");
-      Value *MOutIn = B.CreateXor(
+      // Target O Split-Prefix A2B caller: K-blind (UF, WF) before P0/G0, keep
+      // `P0Masked = Barrier(P0 ^ MOut)` strictly local, execute Kogge-Stone
+      // stages 1..2 (`Shift = 1, 2`) inline to reduce `(P0, G0) -> (P2, G2)`
+      // (destroying `P0` before the call!), and blind `P2`/`G2` with
+      // independent per-variant odd multipliers so hooking `@__lyra_vm_a2b_*`
+      // cannot recover `U`, `W`, `MOut`, or `U + W`.
+      Value *UF = B.CreateFreeze(MV.A, "vm.a2b.uf");
+      Value *WF = B.CreateFreeze(MV.B, "vm.a2b.wf");
+      Value *KMask = B.CreateXor(
           MOut,
-          B.CreateMul(TKey, ConstantInt::get(ITy, HP.a2bMulM(Variant, Bits)),
-                      "vm.a2b.km"),
-          "vm.a2b.min");
-      CallInst *RawVOut = B.CreateCall(
-          A2BFn, permuteVmA2BArgs(Variant, UIn, WIn, MOutIn, TKey),
-          "vm.a2b.raw");
-      RawVOut->setCallingConv(CallingConv::Fast);
-      Value *VOut = emitVmA2BOutputUntwist(B, M, RawVOut, TKey, Bits, Variant,
-                                           HP);
+          ConstantInt::get(ITy, (nextRandom(ThreadSeed) | UINT64_C(1)) &
+                                    VmHelperParams::maskBits(Bits)),
+          "vm.a2b.kmk");
+      Value *U1 = MaskBarrier(B.CreateXor(UF, KMask, "vm.a2b.u1"), "vm.a2b.u1b");
+      Value *W1 = MaskBarrier(B.CreateXor(WF, KMask, "vm.a2b.w1"), "vm.a2b.w1b");
+      Value *P0 = B.CreateXor(U1, W1, "vm.a2b.p0");
+      Value *P0Masked = MaskBarrier(B.CreateXor(P0, MOut, "vm.a2b.pm"),
+                                    "vm.a2b.pmb");
+      Value *G0 = B.CreateXor(
+          B.CreateAnd(U1, W1, "vm.a2b.g0a"),
+          B.CreateAnd(KMask, B.CreateNot(P0, "vm.a2b.np0"), "vm.a2b.g0b"),
+          "vm.a2b.g0");
+      if (CanBarrier) {
+        FunctionType *OrdTy = FunctionType::get(ITy, {ITy, ITy}, false);
+        InlineAsm *OrdAsm = InlineAsm::get(OrdTy, "", "=r,0,r", false);
+        CallInst *OrdCI =
+            B.CreateCall(OrdTy, OrdAsm, {G0, P0Masked}, "vm.a2b.g.ord");
+        OrdCI->setDoesNotAccessMemory();
+        OrdCI->setDoesNotThrow();
+        OrdCI->addFnAttr(Attribute::WillReturn);
+        G0 = OrdCI;
+      }
+      Value *G1 = B.CreateXor(
+          G0, B.CreateAnd(P0, B.CreateShl(G0, ConstantInt::get(ITy, 1), "vm.a2b.g0s"), "vm.a2b.p0g"),
+          "vm.a2b.g1");
+      Value *P1 = B.CreateAnd(
+          P0, B.CreateShl(P0, ConstantInt::get(ITy, 1), "vm.a2b.p0s"),
+          "vm.a2b.p1");
+      Value *G2 = B.CreateXor(
+          G1, B.CreateAnd(P1, B.CreateShl(G1, ConstantInt::get(ITy, 2), "vm.a2b.g1s"), "vm.a2b.p1g"),
+          "vm.a2b.g2");
+      Value *P2 = B.CreateAnd(
+          P1, B.CreateShl(P1, ConstantInt::get(ITy, 2), "vm.a2b.p1s"),
+          "vm.a2b.p2");
+      Value *PMask = B.CreateMul(
+          TKey, ConstantInt::get(ITy, HP.a2bMulA(Variant, Bits)), "vm.a2b.pmk");
+      Value *GMask = B.CreateMul(
+          TKey, ConstantInt::get(ITy, HP.a2bMulB(Variant, Bits)), "vm.a2b.gmk");
+      Value *P2In = B.CreateXor(P2, PMask, "vm.a2b.p2in");
+      Value *G2In = B.CreateXor(G2, GMask, "vm.a2b.g2in");
+      CallInst *RawCarry = B.CreateCall(
+          A2BFn, permuteVmA2BArgs(Variant, P2In, G2In, TKey), "vm.a2b.raw");
+      RawCarry->setCallingConv(CallingConv::Fast);
+      Value *Carry =
+          emitVmA2BOutputUntwist(B, M, RawCarry, TKey, Bits, Variant, HP);
+      Value *VOut = B.CreateXor(P0Masked, Carry, "vm.a2b.v");
       return {VOut, MOut, false};
     }
     Value *UF = B.CreateFreeze(MV.A, "vm.a2b.uf");
@@ -15274,8 +16204,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           MaskBarrier(B.CreateXor(MV.A, W.BW, "vm.dag.m1"), "vm.dag.m1b");
       Enc = B.CreateXor(M1, MV.B, "vm.reg.enc");
     }
-    FinishWriteX(Ty, DstIdx, Enc, W.BiasedBNT, W.CurStep, /*AdvanceStep=*/true,
-                 W.SlotKey, W.AddM, nullptr, W.Rot);
+    Value *FinishIdx =
+        IsDomPoolType(Ty)
+            ? B.CreateAnd(DstIdx, B.getInt32(0x3ffu), "vm.dag.ci")
+            : DstIdx;
+    FinishWriteX(Ty, FinishIdx, Enc, W.BiasedBNT, W.CurStep,
+                 /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot);
   };
   unsigned VmDynEqSites = 0;
   constexpr unsigned MaxVmDynEqSitesPerFunc = 4;
@@ -15530,9 +16464,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     unsigned W = cast<IntegerType>(Ty)->getBitWidth();
     bool Wide = W > 32;
     IntegerType *NTy = Wide ? I64 : cast<IntegerType>(I32);
-    Value *SIdx = StorageIndexFromIndex32(N, Index);
+    Value *CleanIdx = IsDomPoolType(Ty)
+                          ? B.CreateAnd(Index, B.getInt32(0x3ffu), "vm.vr.ci")
+                          : Index;
+    Value *SIdx = StorageIndexFromIndex32(N, CleanIdx);
     Value *X = B.CreateLoad(Ty, Address(Ty, SIdx), "vm.value");
-    Value *SlotKey = ComputeSlotKey(Wide, Index);
+    Value *SlotKey = ComputeSlotKey(Wide, CleanIdx);
     Value *Key32 = TruncOrSame(SlotKey, I32, "vm.perm.k32");
     Value *RawB = B.CreateLoad(
         NTy, NonceAddressAt(N, NonceIndexFromKey32(N, Key32)), "vm.rm.rb");
@@ -15561,8 +16498,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         "vm.rm.rdecb");
     Value *ReMaskB = MaskBarrier(ReT, "vm.rm.retb");
     if (IsDomPoolType(Ty)) {
-      auto [DA, DB] = EmitDomDecodeBool(Ty, Index, BNT, DecV, ReMaskB);
-      return {DA, DB, false};
+      auto [XA, XB] = EmitDomDecodeBool(Ty, Index, BNT, DecV, ReMaskB);
+      return {XA, XB, false};
     }
     return {DecV, ReMaskB, false};
   };
@@ -15715,8 +16652,21 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       if (MaskState)
         MaskState = LocalMask;
       Value *TDArg = TagDelta32 ? TagDelta32 : B.getInt32(0);
+      // Target O: Caller-local ephemeral blinding mask `EqBlind` (never passed
+      // to `@__lyra_vm_eq_*`) preserves `(L ^ EqBlind) == (R ^ EqBlind) <=> L == R`
+      // so hooking the shared equality helper never observes plaintext `L` or `R`.
+      Value *EqBlind = MaskBarrier(
+          TruncOrSame(
+              B.CreateMul(
+                  B.CreateXor(LocalMask, CurStepVal, "vm.eq.bl0"),
+                  ConstantInt::get(I64, nextRandom(SeedIn) | UINT64_C(1)),
+                  "vm.eq.bl1"),
+              ITy, "vm.eq.blt"),
+          "vm.eq.bl");
+      Value *LABlind = B.CreateXor(LA, EqBlind, "vm.eq.lab");
+      Value *RABlind = B.CreateXor(RA, EqBlind, "vm.eq.rab");
       CallInst *EqCall = B.CreateCall(
-          EqFn, {LA, LB, RA, RB, DynEnt64, TDArg}, "vm.eq.bit");
+          EqFn, {LABlind, LB, RABlind, RB, DynEnt64, TDArg}, "vm.eq.bit");
       EqCall->setCallingConv(CallingConv::Fast);
       return Cmp->getPredicate() == ICmpInst::ICMP_NE
                  ? B.CreateXor(EqCall, B.getInt1(true), "vm.eq.ne")
@@ -16514,6 +17464,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Y = B.CreateAdd(B.CreateAdd(B.CreateMul(VarMV.A, M1Val, "vm.bij.um"),
                                   K1C, "vm.bij.uk"),
                       B.CreateMul(VarMV.B, M1Val, "vm.bij.mm"), "vm.bij.a1");
+    } else if (UseThreadedDispatch) {
+      Value *LocalMS = InitDynMaskState();
+      MaskedVal AddV = ToAdd(VarMV, LocalMS);
+      Y = B.CreateAdd(B.CreateAdd(B.CreateMul(AddV.A, M1Val, "vm.bij.um"),
+                                  K1C, "vm.bij.uk"),
+                      B.CreateMul(AddV.B, M1Val, "vm.bij.mm"), "vm.bij.a1");
     } else {
       Value *VF = B.CreateFreeze(VarMV.A, "vm.bij.vf");
       Value *MF = B.CreateFreeze(VarMV.B, "vm.bij.mf");
@@ -17048,6 +18004,35 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         return {CurA, CurB, Ops[0].IsAdd};
       }
       Value *Amt = Ops.size() > 1 ? UnmaskShare(Ops[1]) : Inst->getOperand(1);
+      if (UseThreadedDispatch && CanBarrier && Ops.size() == 1 &&
+          (W == 8 || W == 16 || W == 32 || W == 64)) {
+        if (auto *AmtCI = dyn_cast<ConstantInt>(Amt)) {
+          uint64_t K = AmtCI->getZExtValue();
+          if (K >= 2 && K < W) {
+            auto *ITy = cast<IntegerType>(DstTy);
+            uint64_t K1A = 1u + (nextRandom(PolyMaskSeed) % (K - 1u));
+            uint64_t K2A = K - K1A;
+            uint64_t K1B = 1u + (nextRandom(PolyMaskSeed) % (K - 1u));
+            uint64_t K2B = K - K1B;
+            Value *A1 = emitBlindedInt(B, ITy, K1A, PolyMaskSeed,
+                                       "vm.mshl.k1a.op", "vm.mshl.k1a");
+            Value *A2 = emitBlindedInt(B, ITy, K2A, PolyMaskSeed,
+                                       "vm.mshl.k2a.op", "vm.mshl.k2a");
+            Value *B1 = emitBlindedInt(B, ITy, K1B, PolyMaskSeed,
+                                       "vm.mshl.k1b.op", "vm.mshl.k1b");
+            Value *B2 = emitBlindedInt(B, ITy, K2B, PolyMaskSeed,
+                                       "vm.mshl.k2b.op", "vm.mshl.k2b");
+            Value *SA1 =
+                MaskBarrier(B.CreateShl(Ops[0].A, A1, "vm.mshl.v1"),
+                            "vm.mshl.v1b");
+            Value *SB1 =
+                MaskBarrier(B.CreateShl(Ops[0].B, B1, "vm.mshl.m1"),
+                            "vm.mshl.m1b");
+            return {B.CreateShl(SA1, A2, "vm.mshl.v"),
+                    B.CreateShl(SB1, B2, "vm.mshl.m"), Ops[0].IsAdd};
+          }
+        }
+      }
       // (A + B) << s == (A << s) + (B << s) (mod 2^W), so Shl stays in the
       // additive domain without a Kogge-Stone A2B conversion.
       return {B.CreateShl(Ops[0].A, Amt, "vm.mshl.v"),
@@ -17100,6 +18085,41 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         return {CurA, CurB, false};
       }
       Value *Amt = Ops.size() > 1 ? UnmaskShare(Ops[1]) : Inst->getOperand(1);
+      if (UseThreadedDispatch && CanBarrier && Ops.size() == 1 &&
+          (W == 8 || W == 16 || W == 32 || W == 64)) {
+        if (auto *AmtCI = dyn_cast<ConstantInt>(Amt)) {
+          uint64_t K = AmtCI->getZExtValue();
+          if (K >= 2 && K < W) {
+            auto *ITy = cast<IntegerType>(DstTy);
+            uint64_t K1A = 1u + (nextRandom(PolyMaskSeed) % (K - 1u));
+            uint64_t K2A = K - K1A;
+            uint64_t K1B = 1u + (nextRandom(PolyMaskSeed) % (K - 1u));
+            uint64_t K2B = K - K1B;
+            Value *A1 = emitBlindedInt(B, ITy, K1A, PolyMaskSeed,
+                                       "vm.mrsh.k1a.op", "vm.mrsh.k1a");
+            Value *A2 = emitBlindedInt(B, ITy, K2A, PolyMaskSeed,
+                                       "vm.mrsh.k2a.op", "vm.mrsh.k2a");
+            Value *B1 = emitBlindedInt(B, ITy, K1B, PolyMaskSeed,
+                                       "vm.mrsh.k1b.op", "vm.mrsh.k1b");
+            Value *B2 = emitBlindedInt(B, ITy, K2B, PolyMaskSeed,
+                                       "vm.mrsh.k2b.op", "vm.mrsh.k2b");
+            if (Opc == Instruction::LShr) {
+              Value *SA1 = MaskBarrier(B.CreateLShr(X.A, A1, "vm.mlshr.v1"),
+                                       "vm.mlshr.v1b");
+              Value *SB1 = MaskBarrier(B.CreateLShr(X.B, B1, "vm.mlshr.m1"),
+                                       "vm.mlshr.m1b");
+              return {B.CreateLShr(SA1, A2, "vm.mlshr.v"),
+                      B.CreateLShr(SB1, B2, "vm.mlshr.m"), false};
+            }
+            Value *SA1 = MaskBarrier(B.CreateAShr(X.A, A1, "vm.mashr.v1"),
+                                     "vm.mashr.v1b");
+            Value *SB1 = MaskBarrier(B.CreateAShr(X.B, B1, "vm.mashr.m1"),
+                                     "vm.mashr.m1b");
+            return {B.CreateAShr(SA1, A2, "vm.mashr.v"),
+                    B.CreateAShr(SB1, B2, "vm.mashr.m"), false};
+          }
+        }
+      }
       if (Opc == Instruction::LShr)
         return {B.CreateLShr(X.A, Amt, "vm.mlshr.v"),
                 B.CreateLShr(X.B, Amt, "vm.mlshr.m"), false};
@@ -17396,6 +18416,48 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         }
         Value *Amt =
             Ops.size() > 2 ? UnmaskShare(Ops[2]) : Call->getArgOperand(2);
+        if (UseThreadedDispatch && CanBarrier && Ops.size() == 2 &&
+            Call->getArgOperand(0) == Call->getArgOperand(1) &&
+            (W == 8 || W == 16 || W == 32 || W == 64)) {
+          if (auto *AmtCI = dyn_cast<ConstantInt>(Amt)) {
+            uint64_t K = AmtCI->getZExtValue() & (W - 1u);
+            if (K != 0u) {
+              // Target O v4: Dynamic independent 2-step split rotate on each
+              // Boolean share so cipher rotate constants (`rol reg, 0x7/0xb`)
+              // NEVER appear as literals in `.text` or `cl` traces!
+              auto *ITy = cast<IntegerType>(DstTy);
+              Value *WMaskV = ConstantInt::get(ITy, W - 1u);
+              Value *R1A = MaskBarrier(
+                  B.CreateAnd(NextDynMask(MaskState, ITy), WMaskV,
+                              "vm.mfsh.r1a"),
+                  "vm.mfsh.r1ab");
+              Value *R1B = MaskBarrier(
+                  B.CreateAnd(NextDynMask(MaskState, ITy), WMaskV,
+                              "vm.mfsh.r1b"),
+                  "vm.mfsh.r1bb");
+              Value *KA = emitBlindedInt(B, ITy, K, PolyMaskSeed,
+                                         "vm.mfsh.ka.op", "vm.mfsh.ka");
+              Value *KB = emitBlindedInt(B, ITy, K, PolyMaskSeed,
+                                         "vm.mfsh.kb.op", "vm.mfsh.kb");
+              Value *R2A = MaskBarrier(
+                  B.CreateAnd(B.CreateSub(KA, R1A, "vm.mfsh.d2a"), WMaskV,
+                              "vm.mfsh.r2a"),
+                  "vm.mfsh.r2ab");
+              Value *R2B = MaskBarrier(
+                  B.CreateAnd(B.CreateSub(KB, R1B, "vm.mfsh.d2b"), WMaskV,
+                              "vm.mfsh.r2b"),
+                  "vm.mfsh.r2bb");
+              Value *A1 = MaskBarrier(
+                  B.CreateCall(IntrFn, {X.A, X.A, R1A}, "vm.mfsh.v1"),
+                  "vm.mfsh.v1b");
+              Value *B1 = MaskBarrier(
+                  B.CreateCall(IntrFn, {X.B, X.B, R1B}, "vm.mfsh.m1"),
+                  "vm.mfsh.m1b");
+              return {B.CreateCall(IntrFn, {A1, A1, R2A}, "vm.mfsh.v"),
+                      B.CreateCall(IntrFn, {B1, B1, R2B}, "vm.mfsh.m"), false};
+            }
+          }
+        }
         return {B.CreateCall(IntrFn, {X.A, Y.A, Amt}, "vm.mfsh.v"),
                 B.CreateCall(IntrFn, {X.B, Y.B, Amt}, "vm.mfsh.m"), false};
       }
@@ -17630,6 +18692,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                         bool TableSplitArg = false) {
     Register R = P.Registers.lookup(Source);
     uint32_t PhysIdx = UseRegMask ? RegLogToPhys[R.Pool][R.Index] : R.Index;
+    uint32_t PackedIdx = PackVRegWord(R.Pool, PhysIdx);
     Type *Ty = Source->getType();
     if (TableSplitArg && UseThreadedDispatch && UseRegMask &&
         Ty->isIntegerTy() && IsMaskedPoolType(Ty)) {
@@ -17639,7 +18702,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         AffWrite WRec = BeginWriteB(Ty, B.getInt32(PhysIdx), /*IsInit=*/true);
         if (IsDomPoolType(Ty))
           std::tie(SA, SB) = EmitDomEncodeBool(
-              Ty, B.getInt32(PhysIdx), WRec.BNT, WRec.EpochKey, SA, SB);
+              Ty, B.getInt32(PackedIdx), WRec.BNT, WRec.EpochKey, SA, SB);
         Value *EncV = B.CreateXor(
             B.CreateXor(SA, WRec.BW, "vm.tbl.sa.m"), SB, "vm.tbl.enc");
         FinishWriteX(Ty, B.getInt32(PhysIdx), EncV, WRec.BiasedBNT,
@@ -17648,7 +18711,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         return;
       }
     }
-    WriteRegCore(Ty, B.getInt32(PhysIdx), ValueToStore, /*IsInit=*/true);
+    WriteRegCore(Ty, B.getInt32(PackedIdx), ValueToStore, /*IsInit=*/true);
   };
   auto EmitI32Param = [&](uint32_t V, const char *OpName,
                           const char *DecName) -> Value * {
@@ -17718,6 +18781,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
   Value *StackNextRowMulVal = nullptr;
   Value *StackNextRotOffVal = nullptr;
   Value *StackNextDeltaVal = nullptr;
+  Value *StackCodeKeyVal = nullptr;
   Value *StackPathDeltaAVal = nullptr;
   uint32_t StackPathBMul = 1u;
   uint32_t StackPathBAdd = 1u;
@@ -17900,6 +18964,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     StackNextDeltaVal =
         MaskBarrier(B.CreateXor(StackCodeKey, StackNextKey, "vm.sn.d0"),
                     "vm.sn.delta");
+    StackCodeKeyVal = StackCodeKey;
     BaseKeyVal = B.CreateXor(BaseKeyVal, StackCodeKey, "vm.sc.bk");
     if (PoolCtxInitAnchor)
       if (auto *BKInst = dyn_cast_or_null<Instruction>(BaseKeyVal))
@@ -18687,19 +19752,22 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Register R = P.Registers.lookup(K);
       uint32_t PhysIdx = UseRegMask ? RegLogToPhys[R.Pool][R.Index] : R.Index;
       Value *IdxVal = B.getInt32(PhysIdx);
+      Value *PackedIdxVal =
+          IsDomPoolType(ITy) ? B.getInt32(PackVRegWord(R.Pool, PhysIdx))
+                             : IdxVal;
       Value *InitMix = B.CreateXor(
           RegSaltVal, ConstantInt::get(I64, nextRandom(OpaqueSeed)),
           "vm.rm.init.b");
       Value *ShareA = ScaledVal;
       Value *ShareB = AffA(ITy);
-      if (OutlinedInitShares(ITy, IdxVal, ShareA, ShareB, InitMix))
+      if (OutlinedInitShares(ITy, PackedIdxVal, ShareA, ShareB, InitMix))
         continue;
       if (NoncePoolMask[PoolIndex(ITy)] != 0)
         EmittedInlineInit = true;
       AffWrite W = BeginWriteB(ITy, IdxVal, /*IsInit=*/true);
       if (IsDomPoolType(ITy))
-        std::tie(ShareA, ShareB) =
-            EmitDomEncodeBool(ITy, IdxVal, W.BNT, W.EpochKey, ShareA, ShareB);
+        std::tie(ShareA, ShareB) = EmitDomEncodeBool(
+            ITy, PackedIdxVal, W.BNT, W.EpochKey, ShareA, ShareB);
       Value *EncConst = B.CreateXor(B.CreateXor(ShareA, W.BW, "vm.msk.c1"),
                                     ShareB, "vm.aff.const");
       FinishWriteX(ITy, IdxVal, EncConst, W.BiasedBNT, W.CurStep,
@@ -18723,19 +19791,24 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Register R = P.Registers.lookup(K);
       uint32_t PhysIdx = RegLogToPhys[R.Pool][R.Index];
       Value *IdxVal = B.getInt32(PhysIdx);
+      Value *PackedIdxVal =
+          IsDomPoolType(CFP->getType())
+              ? B.getInt32(PackVRegWord(R.Pool, PhysIdx))
+              : IdxVal;
       Value *InitMix = B.CreateXor(
           RegSaltVal, ConstantInt::get(I64, nextRandom(OpaqueSeed)),
           "vm.rm.init.b");
       Value *ShareA = ScaledVal;
       Value *ShareB = AffA(MTy);
-      if (OutlinedInitShares(CFP->getType(), IdxVal, ShareA, ShareB, InitMix))
+      if (OutlinedInitShares(CFP->getType(), PackedIdxVal, ShareA, ShareB,
+                             InitMix))
         continue;
       if (NoncePoolMask[PoolIndex(CFP->getType())] != 0)
         EmittedInlineInit = true;
       AffWrite W = BeginWriteB(CFP->getType(), IdxVal, /*IsInit=*/true);
       if (IsDomPoolType(CFP->getType()))
         std::tie(ShareA, ShareB) = EmitDomEncodeBool(
-            CFP->getType(), IdxVal, W.BNT, W.EpochKey, ShareA, ShareB);
+            CFP->getType(), PackedIdxVal, W.BNT, W.EpochKey, ShareA, ShareB);
       Value *EncConst = B.CreateXor(B.CreateXor(ShareA, W.BW, "vm.msk.c1"),
                                     ShareB, "vm.aff.const");
       FinishWriteX(CFP->getType(), IdxVal, EncConst, W.BiasedBNT, W.CurStep,
@@ -18803,10 +19876,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       const PooledConstEntry &Entry = List[K];
       Register R = P.Registers.lookup(Entry.K);
       uint32_t PhysIdx = RegLogToPhys[R.Pool][R.Index];
+      uint32_t PackedIdx =
+          IsDomPoolType(PoolTy) ? PackVRegWord(R.Pool, PhysIdx) : PhysIdx;
       uint64_t StepMix =
           cinitStepMixHost(CState, K, ValStride64, CInitVar, HP);
       uint32_t EncIdx =
-          PhysIdx ^ static_cast<uint32_t>(IdxKey + K * IdxStride) ^
+          PackedIdx ^ static_cast<uint32_t>(IdxKey + K * IdxStride) ^
           static_cast<uint32_t>(StepMix);
       uint64_t EntryKey = (AffA64 ^ StepMix) & Mask;
       uint64_t EncVal = (Entry.RawBits ^ EntryKey) & Mask;
@@ -18905,7 +19980,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                     B.CreateMul(IdxPhi, B.getInt32(IdxStride), "vm.cinit.is"),
                     "vm.cinit.im0"),
         B.CreateTrunc(StepMix, I32, "vm.cinit.im1"), "vm.cinit.im");
-    Value *PhysIdx = B.CreateXor(RawIdx, IdxMask, "vm.cinit.pi");
+    Value *RawPhysIdx = B.CreateXor(RawIdx, IdxMask, "vm.cinit.pi");
+    Value *PhysIdx = IsDomPoolType(PoolTy)
+                         ? B.CreateAnd(RawPhysIdx, B.getInt32(0x3ffu),
+                                       "vm.cinit.ci")
+                         : RawPhysIdx;
     Value *EncC = B.CreateLoad(
         ITy, B.CreateInBoundsGEP(ValArrTy, ValGV, {B.getInt32(0), IdxPhi},
                                  "vm.cinit.vp"),
@@ -18947,7 +20026,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             : nullptr;
     Value *EncConst = nullptr;
     if (IsDomPoolType(PoolTy)) {
-      auto [DomA, DomB] = EmitDomEncodeBool(PoolTy, PhysIdx, BNT, Epoch0Key,
+      auto [DomA, DomB] = EmitDomEncodeBool(PoolTy, RawPhysIdx, BNT, Epoch0Key,
                                             EncC, EntryKey);
       EncConst = B.CreateXor(B.CreateXor(DomA, BW, "vm.msk.c1"), DomB,
                              "vm.aff.const");
@@ -19218,6 +20297,23 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
     }
     return Word;
   };
+  auto LookupSoleBakedKey22 = [&](Type *Ty, unsigned FieldIdx) -> Value * {
+    if (!IsDomPoolType(Ty) || CurEmitHandlerIdx >= HandlerUseCount.size() ||
+        HandlerUseCount[CurEmitHandlerIdx] != 1u || FieldIdx >= RecordWords)
+      return nullptr;
+    unsigned N = PoolIndex(Ty);
+    uint32_t SoleLog = HandlerSoleRecord[CurEmitHandlerIdx];
+    uint8_t PIdx = RecordSlotPool[SoleLog][FieldIdx];
+    uint32_t SolePhys = RecordSlotPhys[SoleLog][FieldIdx];
+    if (PIdx != N || PIdx >= VRegKey22.size() ||
+        SolePhys >= VRegKey22[PIdx].size() || VRegKey22[PIdx][SolePhys] == 0u)
+      return nullptr;
+    uint32_t K = VRegKey22[PIdx][SolePhys];
+    return CanBarrier
+               ? emitBlindedInt(B, cast<IntegerType>(I32), K, KeySeed,
+                                "vm.vr.bk.op", "vm.vr.bk")
+               : B.getInt32(K);
+  };
   auto ReadAffField = [&](Type *Ty,
                           unsigned FieldIdx) -> std::pair<Value *, Value *> {
     if (CurEmitHandlerIdx < EmittedHandlerFieldMask.size() &&
@@ -19274,13 +20370,31 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       auto Raw = emitVmReadUntwist(B, M, Raw0, Raw1, EffKey, W, Variant, HP);
       // Split-domain: `@__lyra_vm_read_f_{32,64}` tail-called `@__lyra_vm_read_{32,64}`
       // which ran E_outer^{-1}(Y) -> V1 and returned twisted `(V1 ^ EffKey, BNT)`.
-      // Complete E_inner^{-1}(V1; Index, BNT) inline at the call site.
-      if (IsDomPoolType(Ty))
-        return EmitDomDecodeInnerFromV1(Ty, Field(FieldIdx), Raw.second,
-                                        Raw.first, EffKey);
+      // Complete E_inner^{-1}(V1; RawWord, BNT, Key22) inline at the call site,
+      // overriding Key22 with a blinded baked constant on 1-of-1 handlers.
+      if (IsDomPoolType(Ty)) {
+        Value *RawWord = Field(FieldIdx);
+        return EmitDomDecodeInnerFromV1(Ty, RawWord, Raw.second, Raw.first,
+                                        EffKey,
+                                        LookupSoleBakedKey22(Ty, FieldIdx));
+      }
       return Raw;
     }
-    return ReadAff(Ty, Field(FieldIdx));
+    Value *RawWord = Field(FieldIdx);
+    Value *TagErr32 = nullptr;
+    if (P.EnableKeyedBytecode && P.EnableOpaqueDispatch && FieldIdx > 0 &&
+        DispatchPcKey && !IsDomPoolType(Ty)) {
+      Value *BaseK32 = BaseKeyVal ? EffBaseKey() : B.getInt32(0);
+      if (StackCodeKeyVal)
+        BaseK32 = B.CreateXor(BaseK32, StackCodeKeyVal, "vm.rf.tbk");
+      Value *CleanIdx = B.CreateAnd(RawWord, B.getInt32(0x3ffu), "vm.rf.ci");
+      Value *GotTag = B.CreateLShr(RawWord, B.getInt32(10u), "vm.rf.gt");
+      Value *ExpTag = emitVmOperandTag22(B, DispatchPcKey, B.getInt32(FieldIdx),
+                                         CleanIdx, BaseK32, HP, "vm.rf");
+      TagErr32 = B.CreateXor(GotTag, ExpTag, "vm.rf.te");
+    }
+    return ReadAffRaw(Ty, RawWord, TagErr32,
+                      LookupSoleBakedKey22(Ty, FieldIdx));
   };
   auto ReadRegField = [&](Type *Ty, unsigned FieldIdx) -> Value * {
     if (!IsMaskedPoolType(Ty))
@@ -20898,7 +22012,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Out.ExtraGlobals.push_back(MTGV);
 
       Value *DstIdx = Field(1);
-      Value *RawIdx = ReadReg(H.Ty2, Field(2));
+      Value *RawIdx = ReadRegField(H.Ty2, 2);
       Value *Idx32 = RawIdx->getType() == I32
                          ? RawIdx
                          : (cast<IntegerType>(RawIdx->getType())->getBitWidth() < 32
@@ -21043,9 +22157,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       GepClone->dropUnknownNonDebugMetadata();
       if (H.PreBinOp) {
         GepClone->setOperand(
-            0, ReadReg(H.Source->getOperand(0)->getType(), Field(2)));
-        Value *Lhs = ReadReg(H.PreBinOp->getOperand(0)->getType(), Field(3));
-        Value *Rhs = ReadReg(H.PreBinOp->getOperand(1)->getType(), Field(4));
+            0, ReadRegField(H.Source->getOperand(0)->getType(), 2));
+        Value *Lhs = ReadRegField(H.PreBinOp->getOperand(0)->getType(), 3);
+        Value *Rhs = ReadRegField(H.PreBinOp->getOperand(1)->getType(), 4);
         Instruction *BoClone = H.PreBinOp->clone();
         BoClone->setDebugLoc(DebugLoc());
         BoClone->dropDbgRecords();
@@ -21076,12 +22190,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               CastClone->dropPoisonGeneratingFlags();
               CastClone->dropUnknownNonDebugMetadata();
               CastClone->setOperand(
-                  0, ReadReg(H.PreCast->getOperand(0)->getType(), Field(3)));
+                  0, ReadRegField(H.PreCast->getOperand(0)->getType(), 3));
               B.Insert(CastClone);
               GepClone->setOperand(1, CastClone);
             } else {
               GepClone->setOperand(
-                  O, ReadReg(H.Source->getOperand(O)->getType(), Field(2 + O)));
+                  O, ReadRegField(H.Source->getOperand(O)->getType(), 2 + O));
             }
           }
       }
@@ -21109,7 +22223,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       } else {
         auto *St = cast<StoreInst>(H.Second);
         MemClone->setOperand(
-            0, ReadReg(St->getValueOperand()->getType(), Field(1)));
+            0, ReadRegField(St->getValueOperand()->getType(), 1));
         MemClone->setOperand(1, GepClone);
         B.Insert(MemClone);
         Next = FallthroughNext();
@@ -21123,7 +22237,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       GepClone->dropDbgRecords();
       GepClone->dropUnknownNonDebugMetadata();
       GepClone->setOperand(
-          0, ReadReg(H.Source->getOperand(0)->getType(), Field(2)));
+          0, ReadRegField(H.Source->getOperand(0)->getType(), 2));
       Value *OffImm = B.CreateSExtOrTrunc(
           Field(3), H.Source->getOperand(1)->getType(), "vm.gep.off");
       GepClone->setOperand(1, OffImm);
@@ -21150,7 +22264,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       } else {
         auto *St = cast<StoreInst>(H.Second);
         MemClone->setOperand(
-            0, ReadReg(St->getValueOperand()->getType(), Field(1)));
+            0, ReadRegField(St->getValueOperand()->getType(), 1));
         MemClone->setOperand(1, GepClone);
         B.Insert(MemClone);
         Next = FallthroughNext();
@@ -21158,8 +22272,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::SuperGepCast: {
-      Value *BasePtr = ReadReg(H.Second->getOperand(0)->getType(), Field(2));
-      Value *RawIdx = ReadReg(H.Source->getOperand(0)->getType(), Field(3));
+      Value *BasePtr = ReadRegField(H.Second->getOperand(0)->getType(), 2);
+      Value *RawIdx = ReadRegField(H.Source->getOperand(0)->getType(), 3);
       Instruction *CastClone = H.Source->clone();
       CastClone->setDebugLoc(DebugLoc());
       CastClone->dropDbgRecords();
@@ -21178,7 +22292,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::SuperMemPostInc: {
-      Value *Ptr = ReadReg(H.Ty2, Field(2));
+      Value *Ptr = ReadRegField(H.Ty2, 2);
       Value *OldVal =
           B.CreateAlignedLoad(H.Ty, Ptr, Align(H.LoadAlign), "vm.rmw.ld");
       Value *Delta = B.CreateSExtOrTrunc(Field(3), H.Ty, "vm.rmw.imm");
@@ -21302,7 +22416,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               Cmp, LbrMV0, FoldCI, DivSeed, H.InLoop,
               UseThreadedDispatch ? &LbrDarkProof : nullptr);
         } else if (IsAffEqCmp(Cmp)) {
-          auto [OX, OB] = ReadAff(H.Ty, Field(3));
+          auto [OX, OB] = ReadAffField(H.Ty, 3);
           bool LeanMask = H.InLoop && !H.CheckIntegrity &&
                           cast<IntegerType>(H.Ty)->getBitWidth() <= 16;
           LbrMaskState = LeanMask ? nullptr : InitDynMaskState();
@@ -21318,7 +22432,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Cond = EmitMaskedValEqCmp(Cmp, LbrMV0, LbrMV1, LbrMaskState, DivSeed,
                                     H.CubicICmp, TD32, H.InLoop);
         } else if (CanEmitMaskedOrdCmp(Cmp)) {
-          auto [OX, OB] = ReadAff(H.Ty, Field(3));
+          auto [OX, OB] = ReadAffField(H.Ty, 3);
           LbrMaskState = InitDynMaskState();
           Value *M0 = NextDynMask(LbrMaskState, H.Ty);
           MaskedVal LMV{B.CreateXor(VL, M0, "vm.lbr.ol"), M0, false};
@@ -21328,7 +22442,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Cond = EmitMaskedValOrdCmp(Cmp->getPredicate(), LbrMV0, LbrMV1,
                                      LbrMaskState, DivSeed, H.InLoop);
         } else {
-          Value *Other = ReadReg(H.Ty, Field(3));
+          Value *Other = ReadRegField(H.Ty, 3);
           Value *LHS = H.Forward == 0 ? VL : Other;
           Value *RHS = H.Forward == 0 ? Other : VL;
           if (UseThreadedDispatch && CanBarrier && H.Ty->isIntegerTy()) {
@@ -21904,7 +23018,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         // Reads the masked i1 VReg as two Boolean shares (CA, CB), computes
         // Cond1 = CA ^ CB and an independent barriered Cond2 = (~CA) ^ (~CB),
         // then scrambles Next -> InvalidSlot and CurTagVal on any flip.
-        auto [CA, CB] = ReadAff(B.getInt1Ty(), Field(2));
+        auto [CA, CB] = ReadAffField(B.getInt1Ty(), 2);
         Value *Cond1 = B.CreateXor(CA, CB, "vm.br.c1");
         Value *Next1 = SelectPC(Cond1, TruePC, FalsePC);
         Value *Cond2 = B.CreateXor(
@@ -21930,7 +23044,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         ++DualCheckBranchCount;
         ++Out.DarkBoundBranches;
       } else {
-        Value *Condition = ReadReg(B.getInt1Ty(), Field(2));
+        Value *Condition = ReadRegField(B.getInt1Ty(), 2);
         Next = SelectPC(Condition, TruePC, FalsePC);
       }
       break;
@@ -21939,9 +23053,9 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *Selector = nullptr;
       Value *SelB = nullptr;
       if (IsAffType(H.Ty)) {
-        std::tie(Selector, SelB) = ReadAff(H.Ty, Field(2));
+        std::tie(Selector, SelB) = ReadAffField(H.Ty, 2);
       } else {
-        Selector = ReadReg(H.Ty, Field(2));
+        Selector = ReadRegField(H.Ty, 2);
       }
       Value *Low = B.CreateZExt(Field(3), B.getInt64Ty());
       Value *High = B.CreateZExt(Field(4), B.getInt64Ty());
@@ -22027,7 +23141,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       break;
     }
     case Kind::SwitchCasePf: {
-      auto [SelV, SelB] = ReadAff(H.Ty, Field(2));
+      auto [SelV, SelB] = ReadAffField(H.Ty, 2);
       Value *PfIdx = Field(3);
       Value *ParamPtr = B.CreateLoad(
           PointerType::get(C, 0),
@@ -22141,7 +23255,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       // `cmpl span, rel` instruction appears anywhere in the VM engine.
       if (UseThreadedDispatch && UseRegMask && CanBarrier &&
           IsAffType(H.Ty) && SwW >= 8 && SwW <= 64) {
-        auto [SelA, SelB] = ReadAff(H.Ty, Field(2));
+        auto [SelA, SelB] = ReadAffField(H.Ty, 2);
         auto EvalMaskedDense = [&](Value *SA, Value *SB, Value *MinIn,
                                    Value *SpanIn,
                                    const char *Suffix) -> Value * {
@@ -22254,7 +23368,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         }
         break;
       }
-      Value *SelVal = ReadReg(H.Ty, Field(2));
+      Value *SelVal = ReadRegField(H.Ty, 2);
       Value *Sel32 = B.CreateZExtOrTrunc(SelVal, I32, "vm.swd.s32");
       Value *Rel = B.CreateSub(Sel32, MinV, "vm.swd.rel");
       Value *InRange = B.CreateICmpULT(Rel, SpanV, "vm.swd.ok");
@@ -22300,7 +23414,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         bool AppliedTag = false;
         for (unsigned I = 0; I != aggNumElements(H.Ty); ++I) {
           Type *FTy = aggElementType(H.Ty, I);
-          Value *FV = ReadReg(FTy, Field(2 + I));
+          Value *FV = ReadRegField(FTy, 2 + I);
           if (RetDelta && !AppliedTag && FTy->isIntegerTy()) {
             FV = B.CreateXor(FV, FoldDelta(RetDelta, FTy), "vm.ret.tag");
             AppliedTag = true;
@@ -22318,8 +23432,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         continue;
       }
       if (P.EnableOpaqueDispatch && H.Ty->isIntegerTy(128)) {
-        Value *Lo = ReadReg(I64, Field(2));
-        Value *Hi = ReadReg(I64, Field(3));
+        Value *Lo = ReadRegField(I64, 2);
+        Value *Hi = ReadRegField(I64, 3);
         if (UseRegMask) {
           Value *RetDelta = EmitTagDelta();
           Lo = B.CreateXor(Lo, FoldDelta(RetDelta, I64), "vm.ret.tag");
@@ -22338,7 +23452,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             IsAffType(H.Ty) && H.Ty->isIntegerTy()) {
           unsigned RW = cast<IntegerType>(H.Ty)->getBitWidth();
           if (RW >= 16 && RW <= 64 && (RW % 8) == 0) {
-            auto [RA, RB] = ReadAff(H.Ty, Field(2));
+            auto [RA, RB] = ReadAffField(H.Ty, 2);
             Value *MState = InitDynMaskState();
             auto [NA, NB] =
                 ReMaskShareViaTables(RA, RB, NextDynMask(MState, H.Ty), 4);
@@ -22347,7 +23461,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           }
         }
         if (!RetVal)
-          RetVal = ReadReg(H.Ty, Field(2));
+          RetVal = ReadRegField(H.Ty, 2);
       }
       EmitReturnCore(RetVal, H.Ty);
       continue;
@@ -22377,12 +23491,12 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         if (safeFlatAggregateType(ArgTy, P.EnableOpaqueDispatch)) {
           Value *Agg = PoisonValue::get(ArgTy);
           for (unsigned K = 0; K != aggNumElements(ArgTy); ++K) {
-            Value *FV = ReadReg(aggElementType(ArgTy, K), Field(ArgWord++));
+            Value *FV = ReadRegField(aggElementType(ArgTy, K), ArgWord++);
             Agg = B.CreateInsertValue(Agg, FV, {K}, "vm.inv.arg");
           }
           CallArgs.push_back(Agg);
         } else {
-          CallArgs.push_back(ReadReg(ArgTy, Field(ArgWord++)));
+          CallArgs.push_back(ReadRegField(ArgTy, ArgWord++));
         }
       }
       BasicBlock *OkBB = BasicBlock::Create(C, "vm.inv.ok", &T);
@@ -22593,14 +23707,18 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                     continue;
                   uint32_t PhysSlot =
                       PermuteSlot(OrigDef->getType(), RegIt->second.Index);
-                  WriteRegCore(OrigDef->getType(), B.getInt32(PhysSlot),
+                  WriteRegCore(OrigDef->getType(),
+                               B.getInt32(PackVRegWord(RegIt->second.Pool,
+                                                       PhysSlot)),
                                LoadedSpills[OrigDef], /*IsInit=*/false);
                 }
                 for (auto &[PN, Val] : PhiMoves) {
-                  uint32_t PhysSlot =
-                      PermuteSlot(PN->getType(), P.Registers.lookup(PN).Index);
-                  WriteRegCore(PN->getType(), B.getInt32(PhysSlot), Val,
-                               /*IsInit=*/false);
+                  Register PR = P.Registers.lookup(PN);
+                  uint32_t PhysSlot = PermuteSlot(PN->getType(), PR.Index);
+                  WriteRegCore(
+                      PN->getType(),
+                      B.getInt32(PackVRegWord(PR.Pool, PhysSlot)), Val,
+                      /*IsInit=*/false);
                 }
                 uint32_t LogDestPC = P.BlockPC.lookup(DestBB);
                 uint32_t EncDestPC = P.EnableOpaqueDispatch
@@ -22678,11 +23796,11 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         ResVal = PoisonValue::get(H.Ty);
         for (unsigned I = 0; I != aggNumElements(H.Ty); ++I) {
           Type *FTy = aggElementType(H.Ty, I);
-          Value *FV = ReadReg(FTy, Field(2 + I));
+          Value *FV = ReadRegField(FTy, 2 + I);
           ResVal = B.CreateInsertValue(ResVal, FV, {I}, "vm.res.agg");
         }
       } else {
-        ResVal = ReadReg(H.Ty, Field(2));
+        ResVal = ReadRegField(H.Ty, 2);
       }
       if (UseRegMask && F.getMemoryEffects() == MemoryEffects::unknown() &&
           !F.hasFnAttribute(Attribute::Speculatable)) {
@@ -22916,7 +24034,15 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
       Value *Mix = TruncOrSame(GetPcMix64(), Ty, "vm.cma.mix");
       Value *UIn = ALane.AddUPhi;
       Value *WIn = ALane.AddWPhi;
-      Value *CB = CommitBlind(Ty, ALane.AddIdxPhi);
+      Value *CM64 = GetCommitMask64();
+      Value *DecAddIdx = ALane.AddIdxPhi;
+      if (CM64) {
+        Value *IdxMask = B.CreateXor(B.CreateTrunc(CM64, I32, "vm.cma.cm32"),
+                                     ConstantInt::get(I32, ALane.IdxXor32),
+                                     "vm.cma.ixm");
+        DecAddIdx = B.CreateXor(ALane.AddIdxPhi, IdxMask, "vm.cma.didx");
+      }
+      Value *CB = CommitBlind(Ty, DecAddIdx, nullptr, CM64);
       if (CB) {
         Value *KU = B.CreateAdd(
             B.CreateMul(CB, ConstantInt::get(Ty, ALane.MulU), "vm.cma.mu"),
@@ -22936,7 +24062,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                          /*BarrierMasked=*/false,
                          /*ForceInline=*/ALane.HasLoopWriter);
       CurrentHandlerInLoop = false;
-      EmitBoolCommitJump(Ty, ALane.AddIdxPhi, BoolOut.A, BoolOut.B,
+      EmitBoolCommitJump(Ty, DecAddIdx, BoolOut.A, BoolOut.B,
                          ALane.AddUsePcPhi, ALane.AddOverridePcPhi, CB);
     }
     for (unsigned LaneIdx = 0; LaneIdx != kMaxBoolCommitLanes; ++LaneIdx) {
@@ -23043,14 +24169,43 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
         }
       };
       CurrentHandlerInLoop = Lane.HasLoopWriter;
+      Value *CM64 = GetCommitMask64();
+      Value *DecIdx = Lane.IdxPhi;
+      if (CM64) {
+        Value *IdxMask = B.CreateXor(B.CreateTrunc(CM64, I32, "vm.cm.cm32"),
+                                     ConstantInt::get(I32, Lane.IdxXor32),
+                                     "vm.cm.ixm");
+        DecIdx = B.CreateXor(Lane.IdxPhi, IdxMask, "vm.cm.didx");
+      }
       bool OutlinedCommit = false;
-      if (EmittedInlineCommit && !Lane.HasLoopWriter) {
-        Value *CB = CommitBlind(Ty, Lane.IdxPhi);
+      if (EmittedInlineCommit && !Lane.HasLoopWriter && !InlineAllVRegAccess &&
+          ReadCtxInitAnchor &&
+          (WBits == 8 || WBits == 16 || WBits == 32 || WBits == 64)) {
+        Value *CB = CommitBlind(Ty, DecIdx, nullptr, CM64);
         Value *UA = MaskBarrier(UntwistLaneA(Lane.APhi, Lane.BPhi, CB),
                                 "vm.cm.m1b");
-        Value *UB = MaskBarrier(UntwistLaneB(Lane.APhi, Lane.BPhi, CB),
-                                "vm.cm.m2b");
-        OutlinedCommit = OutlinedWriteShares(Ty, Lane.IdxPhi, UA, UB);
+        auto MakeShareBAfter = [&](Value *FenceDep) -> Value * {
+          Value *OrdA = Lane.APhi;
+          Value *OrdB = Lane.BPhi;
+          if (CanBarrier && FenceDep) {
+            bool Swapped = FullPoly && (Lane.Mode == 2 || Lane.Mode == 4);
+            Value *RawBSrc = Swapped ? Lane.APhi : Lane.BPhi;
+            FunctionType *OrdFT = FunctionType::get(MTy, {MTy, MTy}, false);
+            InlineAsm *OrdIA = InlineAsm::get(OrdFT, "", "=r,0,r", false);
+            CallInst *OrdCI =
+                B.CreateCall(OrdIA, {RawBSrc, FenceDep}, "vm.cm.oob");
+            OrdCI->addFnAttr(Attribute::NoUnwind);
+            OrdCI->addFnAttr(Attribute::WillReturn);
+            OrdCI->setDoesNotAccessMemory();
+            OrdA = Swapped ? static_cast<Value *>(OrdCI)
+                           : static_cast<Value *>(Lane.APhi);
+            OrdB = Swapped ? static_cast<Value *>(Lane.BPhi)
+                           : static_cast<Value *>(OrdCI);
+          }
+          return MaskBarrier(UntwistLaneB(OrdA, OrdB, CB), "vm.cm.m2b");
+        };
+        OutlinedCommit = OutlinedWriteShares(
+            Ty, DecIdx, UA, nullptr, /*AllowInLoop=*/false, MakeShareBAfter);
       }
       if (!OutlinedCommit) {
         EmittedInlineCommit = true;
@@ -23060,8 +24215,8 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
                                   (LaneBits == 8 || LaneBits == 16 ||
                                    LaneBits == 32 || LaneBits == 64);
         AffWrite W =
-            BeginWriteB(Ty, Lane.IdxPhi, /*IsInit=*/false, UseSplitXorM);
-        Value *CB = CommitBlind(Ty, Lane.IdxPhi, W.IdxMul);
+            BeginWriteB(Ty, DecIdx, /*IsInit=*/false, UseSplitXorM);
+        Value *CB = CommitBlind(Ty, DecIdx, W.IdxMul, CM64);
         Value *UA = UntwistLaneA(Lane.APhi, Lane.BPhi, CB);
         if (DomLane) {
           // Zero-coexistence BNT epoch-keyed degree-4 domain commit directly
@@ -23072,7 +24227,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           // materializes either.
           auto [DomMask, DomBase, DomSalt, DomGuard] = GetDomScalars();
           VmDomSlotParams SP =
-              emitVmDomSlotParams(B, LaneBits, Lane.IdxPhi, W.BNT, DomBase,
+              emitVmDomSlotParams(B, LaneBits, DecIdx, W.BNT, DomBase,
                                   DomSalt, DomGuard, HP, "vm.cmd");
           Value *SlotK = emitVmDomSlotK(
               B, LaneBits, SP.SM, SP.CleanIdxW, SP.GuardW, SP.BaseW, SP.SaltW,
@@ -23146,13 +24301,17 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
             Value *M2Rot =
                 B.CreateCall(FshlFn, {PartB, PartB, W.Rot}, "vm.cm.r2");
             Value *VRot = B.CreateXor(M1Rot, M2Rot, "vm.rm.renc");
-            FinishWriteX(Ty, Lane.IdxPhi, VRot, W.BiasedBNT, W.CurStep,
+            Value *FinishIdx =
+                B.CreateAnd(DecIdx, B.getInt32(0x3ffu), "vm.cmd.ci");
+            FinishWriteX(Ty, FinishIdx, VRot, W.BiasedBNT, W.CurStep,
                          /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot,
                          /*PreRotated=*/true);
           } else {
             Value *EncV =
                 MaskBarrier(B.CreateXor(Y, W.BW, "vm.cmd.ey"), "vm.cmd.eyb");
-            FinishWriteX(Ty, Lane.IdxPhi, EncV, W.BiasedBNT, W.CurStep,
+            Value *FinishIdx =
+                B.CreateAnd(DecIdx, B.getInt32(0x3ffu), "vm.cmd.ci");
+            FinishWriteX(Ty, FinishIdx, EncV, W.BiasedBNT, W.CurStep,
                          /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot);
           }
         } else if (UseSplitXorM && W.Rot && W.BWPartA) {
@@ -23203,7 +24362,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
               MaskBarrier(B.CreateXor(UB, PartB, "vm.cm.m2"), "vm.cm.m2x");
           Value *M2Rot = B.CreateCall(FshlFn, {M2, M2, W.Rot}, "vm.cm.r2");
           Value *VRot = B.CreateXor(M1Rot, M2Rot, "vm.rm.renc");
-          FinishWriteX(Ty, Lane.IdxPhi, VRot, W.BiasedBNT, W.CurStep,
+          FinishWriteX(Ty, DecIdx, VRot, W.BiasedBNT, W.CurStep,
                        /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot,
                        /*PreRotated=*/true);
         } else {
@@ -23215,7 +24374,7 @@ void buildCandidate(Plan &P, uint64_t Seed, Candidate &Out) {
           Value *M2 =
               MaskBarrier(UntwistLaneB(Lane.APhi, Lane.BPhi, CB), "vm.cm.m2b");
           Value *EncV = B.CreateXor(M1, M2, "vm.reg.enc");
-          FinishWriteX(Ty, Lane.IdxPhi, EncV, W.BiasedBNT, W.CurStep,
+          FinishWriteX(Ty, DecIdx, EncV, W.BiasedBNT, W.CurStep,
                        /*AdvanceStep=*/true, W.SlotKey, W.AddM, nullptr, W.Rot);
         }
       }
@@ -26743,9 +27902,9 @@ static int32_t lyra_virtualize_function_impl(
   uint64_t After = C.Body->getInstructionCount();
   uint64_t Added = After > Before ? After - Before : 0;
   const uint64_t MaxAdded = IsSharedPre
-                                ? 112000u
+                                ? 144000u
                                 : (EnableThreadedDispatch
-                                       ? 76000u
+                                       ? 96000u
                                        : (EnableOpaqueDispatch ? 14336u : 4096u));
   if (Added > MaxAdded)
     return Skip(GrowthBudget);
