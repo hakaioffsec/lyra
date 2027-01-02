@@ -1256,6 +1256,49 @@ Intrinsic::ID scalarFpIntrinsic(const CallInst &C) {
   }
 }
 
+// Saturating scalar float-to-integer intrinsics (`llvm.fptosi.sat`,
+// `llvm.fptoui.sat`) emitted by Rust `f as iN`/`f as uN` casts. Allowed under
+// `--vm-opaque-dispatch` for scalar binary32/binary64 inputs and `i1`..`i64`
+// integer outputs.
+Intrinsic::ID scalarFpToIntIntrinsic(const CallInst &C) {
+  const auto *F = dyn_cast<Function>(C.getCalledOperand());
+  const auto *ITy = dyn_cast<IntegerType>(C.getType());
+  if (!F || F->getAddressSpace() != 0 || !ITy || ITy->getBitWidth() < 1 ||
+      ITy->getBitWidth() > 64 || C.arg_size() != 1 || C.hasOperandBundles() ||
+      F->getFunctionType() != C.getFunctionType())
+    return Intrinsic::not_intrinsic;
+  Type *SrcTy = C.getArgOperand(0)->getType();
+  if (!(SrcTy->isFloatTy() || SrcTy->isDoubleTy()))
+    return Intrinsic::not_intrinsic;
+  Intrinsic::ID ID = F->getIntrinsicID();
+  return (ID == Intrinsic::fptosi_sat || ID == Intrinsic::fptoui_sat)
+             ? ID
+             : Intrinsic::not_intrinsic;
+}
+
+// Three-way integer comparison intrinsics (`llvm.scmp`, `llvm.ucmp`) emitted
+// by Rust `Ord::cmp` and C++20 `<=>`. Pre-lowered in WorkF to exact branchless
+// `zext(gt) - zext(lt)` so they support `i1`..`i128` inputs and execute in
+// zero-plaintext split shares under `--vm-threaded-dispatch`.
+Intrinsic::ID scalarCmpIntrinsic(const CallInst &C) {
+  const auto *F = dyn_cast<Function>(C.getCalledOperand());
+  const auto *RetTy = dyn_cast<IntegerType>(C.getType());
+  if (!F || F->getAddressSpace() != 0 || !RetTy || RetTy->getBitWidth() < 2 ||
+      RetTy->getBitWidth() > 64 || C.arg_size() != 2 || C.hasOperandBundles() ||
+      F->getFunctionType() != C.getFunctionType())
+    return Intrinsic::not_intrinsic;
+  const auto *ArgTy = dyn_cast<IntegerType>(C.getArgOperand(0)->getType());
+  if (!ArgTy || C.getArgOperand(1)->getType() != ArgTy)
+    return Intrinsic::not_intrinsic;
+  unsigned AW = ArgTy->getBitWidth();
+  if (AW < 1 || (AW > 64 && AW != 128))
+    return Intrinsic::not_intrinsic;
+  Intrinsic::ID ID = F->getIntrinsicID();
+  return (ID == Intrinsic::scmp || ID == Intrinsic::ucmp)
+             ? ID
+             : Intrinsic::not_intrinsic;
+}
+
 // Recognizes Lyra's pure scalar tied-register barrier (`asm "", "=r,0"`)
 // emitted by earlier stages such as `--array-encode` so `--vm-opaque-dispatch`
 // can virtualize array-reading user functions without stripping the barrier.
@@ -1327,8 +1370,20 @@ Intrinsic::ID memoryTransferIntrinsic(const CallInst &C) {
       return Intrinsic::not_intrinsic;
     return ID;
   }
+  case Intrinsic::memcpy_inline: {
+    Type *SrcTy = C.getArgOperand(1)->getType();
+    if (!SrcTy->isPointerTy() || SrcTy->getPointerAddressSpace() != 0 ||
+        !isa<ConstantInt>(C.getArgOperand(2)))
+      return Intrinsic::not_intrinsic;
+    return ID;
+  }
   case Intrinsic::memset:
     if (!C.getArgOperand(1)->getType()->isIntegerTy(8))
+      return Intrinsic::not_intrinsic;
+    return ID;
+  case Intrinsic::memset_inline:
+    if (!C.getArgOperand(1)->getType()->isIntegerTy(8) ||
+        !isa<ConstantInt>(C.getArgOperand(2)))
       return Intrinsic::not_intrinsic;
     return ID;
   default:
@@ -1387,11 +1442,17 @@ bool fixedIntrinsicOperand(const Instruction &I, unsigned Operand) {
     return false;
   if (lyraPureScalarBarrier(*C))
     return Operand == C->getCalledOperandUse().getOperandNo();
-  if (memoryTransferIntrinsic(*C) != Intrinsic::not_intrinsic)
-    return Operand == C->getCalledOperandUse().getOperandNo() || Operand == 3;
+  Intrinsic::ID MemID = memoryTransferIntrinsic(*C);
+  if (MemID != Intrinsic::not_intrinsic) {
+    bool FixedLen =
+        (MemID == Intrinsic::memcpy_inline || MemID == Intrinsic::memset_inline);
+    return Operand == C->getCalledOperandUse().getOperandNo() ||
+           Operand == 3 || (FixedLen && Operand == 2);
+  }
   if (ehTypeIdIntrinsic(*C))
     return Operand == C->getCalledOperandUse().getOperandNo() || Operand == 0;
-  if (scalarFpIntrinsic(*C) != Intrinsic::not_intrinsic)
+  if (scalarFpIntrinsic(*C) != Intrinsic::not_intrinsic ||
+      scalarFpToIntIntrinsic(*C) != Intrinsic::not_intrinsic)
     return Operand == C->getCalledOperandUse().getOperandNo();
   Intrinsic::ID ID = scalarIntegerIntrinsic(*C);
   if (ID == Intrinsic::not_intrinsic)
@@ -1425,6 +1486,7 @@ bool unsafeCall(const CallInst &C, bool AllowOpaqueDispatch) {
              (!AllowOpaqueDispatch ||
               (memoryTransferIntrinsic(C) == Intrinsic::not_intrinsic &&
                scalarFpIntrinsic(C) == Intrinsic::not_intrinsic &&
+               scalarFpToIntIntrinsic(C) == Intrinsic::not_intrinsic &&
                !ehTypeIdIntrinsic(C)))) ||
             F->getFunctionType() != C.getFunctionType() ||
             unsafeCC(F->getCallingConv()) || unsafeAttributes(F->getAttributes())))
@@ -23859,7 +23921,8 @@ bool needsPreNormalization(const Function &F) {
       }
       if (auto *C = dyn_cast<CallInst>(&I)) {
         if (isIgnorableHintIntrinsic(*C) || isTransparentExpectIntrinsic(*C) ||
-            overflowIntrinsic(*C) != Intrinsic::not_intrinsic)
+            overflowIntrinsic(*C) != Intrinsic::not_intrinsic ||
+            scalarCmpIntrinsic(*C) != Intrinsic::not_intrinsic)
           return true;
       }
       if (hasNormalizableScalarUndefOrPoison(I, /*AllowFP=*/true))
@@ -24003,6 +24066,34 @@ void stripHintsAndExpects(Function &WorkF) {
   }
   for (CallInst *C : Hints)
     C->eraseFromParent();
+}
+
+void lowerScalarCmpIntrinsics(Function &WorkF) {
+  SmallVector<CallInst *, 8> CmpCalls;
+  for (BasicBlock &BB : WorkF) {
+    for (Instruction &I : BB) {
+      if (auto *C = dyn_cast<CallInst>(&I);
+          C && scalarCmpIntrinsic(*C) != Intrinsic::not_intrinsic)
+        CmpCalls.push_back(C);
+    }
+  }
+  for (CallInst *C : CmpCalls) {
+    Intrinsic::ID ID = scalarCmpIntrinsic(*C);
+    IRBuilder<> B(C);
+    Value *A = C->getArgOperand(0);
+    Value *BV = C->getArgOperand(1);
+    Type *RetTy = C->getType();
+    Value *Gt = B.CreateICmp(
+        ID == Intrinsic::scmp ? ICmpInst::ICMP_SGT : ICmpInst::ICMP_UGT, A, BV,
+        "vm.cmp.gt");
+    Value *Lt = B.CreateICmp(
+        ID == Intrinsic::scmp ? ICmpInst::ICMP_SLT : ICmpInst::ICMP_ULT, A, BV,
+        "vm.cmp.lt");
+    Value *Res = B.CreateSub(B.CreateZExt(Gt, RetTy, "vm.cmp.gz"),
+                             B.CreateZExt(Lt, RetTy, "vm.cmp.lz"), "vm.cmp.r");
+    C->replaceAllUsesWith(Res);
+    C->eraseFromParent();
+  }
 }
 
 // Split large switches (16 < NumCases <= MaxSplitSwitchCases) into a balanced
@@ -26577,8 +26668,10 @@ static int32_t lyra_virtualize_function_impl(
       if (InlinedCalleesCount > 0 && EnableOpaqueDispatch)
         NeedNorm = NeedNorm || needsPreNormalization(*WorkF);
     }
-    if (NeedNorm)
+    if (NeedNorm) {
       stripHintsAndExpects(*WorkF);
+      lowerScalarCmpIntrinsics(*WorkF);
+    }
     if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*WorkF))
       PredicatedMergesCount = ifConvertPureDiamonds(*WorkF);
     if (NeedNorm) {
@@ -27099,8 +27192,10 @@ static Reason checkVirtualizePlanOnly(Function &F, uint32_t EnableSuperinstructi
         return UnsafeFunction;
       NeedNorm = NeedNorm || needsPreNormalization(*WorkF);
     }
-    if (NeedNorm)
+    if (NeedNorm) {
       stripHintsAndExpects(*WorkF);
+      lowerScalarCmpIntrinsics(*WorkF);
+    }
     if (EnableSuperinstructions && EnableOpaqueDispatch && hasPureDiamond(*WorkF))
       ifConvertPureDiamonds(*WorkF);
     if (NeedNorm) {
@@ -29241,7 +29336,10 @@ extern "C" int32_t lyra_outline_vm_native_islands(LLVMValueRef FnRef,
           lyraPureScalarBarrier(*CI) ||
           memoryTransferIntrinsic(*CI) != Intrinsic::not_intrinsic ||
           overflowIntrinsic(*CI) != Intrinsic::not_intrinsic ||
-          scalarIntegerIntrinsic(*CI) != Intrinsic::not_intrinsic)
+          scalarCmpIntrinsic(*CI) != Intrinsic::not_intrinsic ||
+          scalarIntegerIntrinsic(*CI) != Intrinsic::not_intrinsic ||
+          (FP && (scalarFpIntrinsic(*CI) != Intrinsic::not_intrinsic ||
+                  scalarFpToIntIntrinsic(*CI) != Intrinsic::not_intrinsic)))
         return false;
       if (unsafeCall(*CI, FP))
         return true;

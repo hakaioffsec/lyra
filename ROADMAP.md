@@ -19,31 +19,34 @@ LLVM or other simplifiers may recover the equations.
 Virtualization includes native pointer memory access, ordinary native calls,
 direct scalar byte-swap/bit-reversal/population-count/bit-scan/funnel-shift/
 min-max/abs/saturating-arithmetic intrinsics, and bounded switches with up to
-16 explicit cases. It is not a sandbox
+16 explicit cases (or up to 64 explicit cases via balanced binary `icmp ult`
+splitting under `--vm-opaque-dispatch`). It is not a sandbox
 and retains the original function ABI and uses private bytecode and per-invocation
 typed register storage, with bounded function selection and IR growth. Unsupported
 functions remain native and intact. Under `--vm-opaque-dispatch`, bit-exact
 IEEE-754 scalar `float`/`double` operations (arithmetic, `fneg`, `fcmp`, FP/int
-conversions, `bitcast`, scalar FP intrinsics, blinded `ConstantFP` initialization,
-and FP fields in flat aggregates), flat 1–4-field scalar aggregates,
-checked-overflow intrinsics, AS0 `memcpy`/`memmove`/`memset`, closed `2..=4`-lane
-byte-sized integer/AS0-pointer SLP vectors (including lane-wise integer
-intrinsics and horizontal reductions), little-endian scalar `i128` graphs
+conversions including saturating `llvm.fptosi.sat`/`llvm.fptoui.sat` casts,
+`bitcast`, scalar FP intrinsics, blinded `ConstantFP` initialization,
+and FP fields in flat aggregates), three-way integer comparisons
+(`llvm.scmp`/`llvm.ucmp`, `i1`..`i128`), flat 1–16-field scalar aggregates,
+checked-overflow intrinsics, AS0 `memcpy`/`memmove`/`memset`/`memcpy.inline`/`memset.inline`,
+closed `2..=4`-lane byte-sized integer/AS0-pointer SLP vectors (including lane-wise
+integer intrinsics and horizontal reductions), little-endian scalar `i128` graphs
 (including split-`i64` `mul` and `i128` ABI parameters and returns), and call
 sites to non-intrinsic variadic callees with scalar integer/pointer arguments
-are supported transparently, alongside closed `2..=4`-lane `float`/`double` and
-`2..=8`-lane `i8`/`i16` SLP vectors, portable zero-libcall `i128`
+are supported transparently, alongside closed `2..=4`-lane `float`/`double`,
+`2..=8`-lane `i16`, and `2..=16`-lane `i8` SLP vectors, portable zero-libcall `i128`
 `udiv`/`sdiv`/`urem`/`srem` via internal `@__lyra_vm_divrem128`, Itanium
 exception handling (`invoke`, `landingpad` with `cleanup`/`catch`/`filter`,
 `llvm.eh.typeid.for`, and `resume` with volatile pool wipe), and Windows MSVC
 SEH (`invoke` unwinding to single- or multi-block terminal or acyclic chained
 `cleanuppad`/`cleanupret` regions and single- or multi-block
-`catchswitch`/`catchpad`/`catchret` handlers using only entry static
-allocas/arguments/constants).
+`catchswitch`/`catchpad`/`catchret` handlers with automatic pre-demotion of up
+to 16 dominating entry-color scalar/pointer SSA captures).
 Extended/quad FP (`half`/`fp128`), variadic FP call arguments, wide/ABI/scalable
 SIMD vectors, variadic function definitions, `i128` external calls,
-nested MSVC funclets (`within %parent_pad`), non-alloca SSA capture into MSVC
-funclets, and unsafe frame/ABI contracts remain excluded.
+nested MSVC funclets (`within %parent_pad`), `>16` or unsupported-type MSVC
+funclet SSA captures, and unsafe frame/ABI contracts remain excluded.
 Optional `--vm-superinstructions`, `--vm-handler-diversify`, `--vm-handler-nonlinear`,
 and `--vm-keyed-bytecode` require `--virtualize` (`--vm-handler-nonlinear` additionally
 requires `--vm-handler-diversify`).
@@ -5216,6 +5219,38 @@ establishes source-reuse clearance for external files.
     - **PGO-driven `lyra inspect --profdata <FILE>` (`--pgo-hot-threshold <COUNT>`)**: ingests authentic LLVM 23 indexed binary `.profdata` (invoking prepared `$LYRA_LLVM_BIN/llvm-profdata show --all-functions --counts` without a shell, bounded to 64 MiB), `llvm-profdata show` text (both frontend `Function count:` and IR `Block counts:`), `.proftext`, and `<name> <count>` tables. Annotates `FunctionRow` (`pgo_count`, `pgo_hot`) and `InspectSummary` (`pgo_hot_threshold`, `pgo_matched_functions`, `pgo_hot_functions`) additively within `schema_version: 1`; demotes empirically hot functions (`pgo_hot == true`) out of starter-profile VM overrides into `--base-preset balanced` while unlocking and prioritizing empirically cold functions (`pgo_hot == false`) for `vm-hardened` overrides.
     - **Hot-inner / cold-outer `--vm-outline-loops`**: opt-in modifier requiring `--virtualize` (`lyra_outline_hot_loops_for_vm`, capped at 2 loops/function and 8/module, `"outlined_hot_loops"` in coverage JSON) that extracts eligible hot inner natural loops (`1..=16` blocks, `2..=128` instructions, `<= 8` inputs, `<= 2` outputs, EH/alloca/indirectbr/ret-free) via LLVM `CodeExtractor` into private `internal noinline` `"lyra.no_vm"` `"lyra.hot_loop_outline"` native helpers before VM selection, allowing cold outer policy/auth logic to run in the hardened threaded VM while $O(N)$ inner loops remain native.
   - *Measured verification (`Rust 1.101.0`, schema-4 `LLVM 23.1.6`):* `cargo fmt --all -- --check`, `570 + 9 + 21` Rust tests (including `tier98_pgo_profdata_parser_handles_llvm_show_proftext_and_kv_formats`, `tier98_inspect_profdata_demotes_pgo_hot_and_promotes_pgo_cold_in_starter_profile`, and MCJIT `tier98_vm_outline_loops_virtualizes_cold_outer_policy_while_keeping_hot_inner_loop_native`), end-to-end binary LLVM 23 `.profdata` `lyra inspect --profdata --emit-profile`, native 65 KiB mixed auth+loop benchmark (`plain` `16.69 ms`, `vm-hardened` `1,427.23 ms` (`85.5x`), `vm-hardened --vm-outline-loops` **`17.42 ms` (`1.04x`, `82x` faster with outer auth virtualized)**), `213` Python tests, and macOS ARM64 `ci_smoke.py --suite smoke`.
+
+- **Shipped Tiers 101–102 (`v1.5.0` & `v1.6.0` — Shared-Engine/Stack-Bytecode VM, RSA-512 Midpoint Dark Keys, Rolling `BNT` Register Domains, Anti-Taint Implicit Flow, 3-Way One-to-Many Handlers, 4-Variant CFI Branch Dispatchers, Ephemeral Array Call Sinks, & Evaluation/CI Upgrades):**
+  - *Shipped in `v1.5.0` (`4d91a84`) & `v1.6.0` (`fbb20a1`):*
+    - Added `--vm-shared-engine` (merging DAG clusters of 2–16 functions with VM-internal masked `VCall`/`VRet`, `MemberBcKey`, and caller-entangled `CtxKey`), `--vm-inline-callees`, `--vm-outline-islands`, and `--vm-stack-bytecode` (ephemeral per-invocation stack bytecode unpacking); derived non-VM and VM one-way dark-key OTP pads from the intermediate RSA-512 modular-exponentiation state `R_mid`; extended `@__lyra_pf_memeq` to idiomatic `strcmp`/`strncmp`/`wcscmp`/`wcsncmp`/`memcmp`/`bcmp` and constant-trip-count comparison loops; expanded VM flat aggregates to `MaxFlatAggregateFields = 16`, SLP vectors to `2..=16 × i8`, and balanced binary switch splitting up to `64` cases.
+    - Upgraded `--vm-threaded-dispatch` with K-blinded 3-network carry-generate A2B, per-write `BNT`-coupled degree-4 register domains + dynamic `PreRot` + per-slot quadratic relative jump tables, 3-way one-to-many polymorphic handlers (up to 112 handlers) with sibling-fused `>= 4`-input `SuperDag`s, and cold-entry 4×2-bit + 2×2-bit `indirectbr` implicit-flow propagation (also added for cold non-VM functions under `--mba-nonlinear` alongside barriered mixed-width cast masking).
+    - Upgraded `--flatten-keyed`/`--flatten-distributed` with cross-block pipelined path-history state (`lyra.flatten.pred`), upgraded `--indirect-branch` to a 4-variant permuted-ABI CFI/unwind-safe IR branch-dispatcher pool covering cold flattened branches and switches, extended `--array-encode-indexed` ephemeral stack-decode + volatile zeroing to bounded (`<= 64`-byte) read-only non-capturing call sinks and Windows MSVC `cleanuppad` EH, normalized macOS Homebrew `sbom.spdx.json` SDK caching + parallel `clang_smoke.py`, and upgraded `eval_trace_devirt.py` / `eval_analysis_impact.py` with TraceLift causal slice-break, Pushan/VMPredator diversity probes, and SRE-Bench unbiased multi-run `pass@k`.
+
+- **Shipped Tiers 103–105 (PRs #250–#253 — Split-Domain Anti-Oracle VM Helpers, CBC Stack-Bytecode + Split SoA Banks + Masked `IoFrame`, 3-Round Feistel & Coupled-Pair `--array-encode-indexed`, & 32-Epoch Monotonic Rolling 4-Topology Feistel VM Register Domains):**
+  - *Target I (PR #250):* Split the VM register domain $E = E_{\text{outer}} \circ E_{\text{inner}}$ across the helper/caller boundary and isolated `PoolCtx[8]` to a volatile-wiped `[4 x i64]` `OuterDomCtx` so shared `@__lyra_vm_read_*` / `@__lyra_vm_write_*` helpers execute only the outer quadratic-rotation layer while dispersed caller sites complete $E_{\text{inner}}$ inline with `=r,0,r` zero-coexistence fences (eliminating the 3-PC shared-helper virtual-register trace oracle); fixed `ReadAffToDyneqPair` active-domain decoding.
+  - *Target J (PR #251):* Split monolithic AoS VM bytecode arrays into 3–4 independently row-rotated, column-shuffled Structure-of-Arrays (SoA) `.rodata` banks with polymorphic widths across seeds (`{3..6}` non-dense; `{13,14,18,19,21,22}` for `SwitchDense`), upgraded `--vm-stack-bytecode` to a compile-time plaintext+ciphertext-feedback CBC/Feistel cipher unpacked onto per-invocation-rotated stack banks with nonlinear position/record-coupled re-keying, and upgraded `--vm-shared-engine` `IoFrame` adapters to zero-plaintext additive shares fused with `CtxKey`.
+  - *Target K (PR #252):* Upgraded `--array-encode-indexed` to a 3-round nonlinear Feistel index bijection (power-of-2 $N \ge 4$) / 3-stage affine+prefix-Feistel+dual-affine bijection (non-power-of-2 $N \ge 3$) paired with **in-place coupled-pair white-box table entanglement** ($N \ge 4$, zero extra `.rodata` bytes, non-adjacent physical pair scattering + 2-round mixed XOR/ADD Feistel unmixing before 4-family element decoding and 3-share consumer fusion).
+  - *Rolling 32-Epoch VM Domains (PR #253):* Replaced the single static per-invocation inner register domain with a monotonic write-once 32-epoch rolling history ring (`vm.domhist` `[32 x i64]` + encoded cursor `vm.domep`, volatile-wiped on normal/EH exits) ratcheted branchlessly mid-execution from live `(PrevKey, CurTagVal, CurPathVal, RegSaltVal)` with masked 5-bit `BNT` epoch stamping, and upgraded caller-side $E_{\text{inner}}$ to a 4-topology unbalanced (`15/17`-bit `i32`, `31/33`-bit `i64`) 2-round full-diffusion Feistel bijection with matched `@__lyra_vm_cinit_d_*` helpers.
+
+- **Shipped Tier 106 (PR #254 — Target L: Sound GFP ARX/Crypto MBA Definedness, CFF `!noundef` Spill Preservation, & Split-Key Decoy `--indirect-call`):**
+  - *Implementation (`src/obfuscator/mba.rs`, `src/obfuscator/nonlinear_mba.rs`, `src/obfuscator/control_flow_flatten.{cpp,rs}`, `src/obfuscator/loop_analysis.h`, `src/obfuscator/indirect_call.rs`, `src/obfuscator/virtualization.cpp`, `src/ir.rs`):*
+    - Upgraded `mba::compute_defined_ints` to a sound greatest-fixed-point (GFP) pruning worklist supporting poison-free shifts, ARX/bit/min-max/saturating intrinsics, non-overlapping `or disjoint` bit-packs (`known_zero_low_bits` + `umax`), and bounded-range non-overflow proofs for `add nuw/nsw`, `zext nneg`, and 0-based unit-step bounded loop counter PHIs (unwrapping `!lyra.opaque_synthetic` guards while still pruning `undef`/`poison`/unproven cycles).
+    - Preserved pre-flattening SSA definedness across `--control-flow-flatten` stack demotion via standard LLVM `!noundef` metadata solely on provably-defined spill reloads, added temporary `"lyra.flatten.cold"` (stripped before `--opaque-symbols`) for flattened small-bounded-loop functions (`<= 16` trips, keeping `"lyra.flatten.acyclic"` RSA-512 strictly O(1)), hardened `synthesize_linear_compact` against InstCombine `t0 ^ t1` / unit-coefficient recombination with adaptive cold high-entropy headroom (`MAX_HI_CONST_REWRITES = 12`), and extended `computeSmallBoundedTripCount` for loop-invariant mask-bounded exit limits (`<= 16` trips).
+    - Hardened `--indirect-call` with per-callsite distinct table slots (up to 256 sites), 2–6 interleaved non-relocated decoys in `lyra_ic_table`, an independently shuffled private companion key table `lyra_ic_keys` encrypted with an index-coupled nonlinear mask, dual `TFunctionU32` index decodes, barriered 2-step relocation-safe bias removal, and entry-hoisted MBA opaque-zero mixing (zero startup ctors across all 5 targets).
+  - *Measured verification (`eval_trace_devirt.py --include-non-vm --seed 42`, `audit_fingerprint.py --strict`, 5-platform CI `7/7`):*
+    - `non-vm-mba-nl`: **`0/22` multi-trace secrets (`0` Sec, `0` DSc across all 5 targets)**: `td_arx_mix` `5/6 → 0/6` (`11.4x` PostO3, Z3 `7,448`), `td_state_crc` `3/4 → 0/4` (`8.0x`, Z3 `14,386`), `td_dense_dispatch` `0/3` (`9.6x`), `td_auth_gate` `0/4` (`7.6x`), `td_tier_policy` `0/4`.
+    - `non-vm-full`: `td_arx_mix` `0/6` (`11.4x`), `td_dense_dispatch` `0/3` (`10.0x`), `td_auth_gate` `0/4` (`5.8x`), `td_tier_policy` `0/4`; `vm-hardened`: `0/22` secrets, `5/5` `BLND`/`BRK`/`Z3=unknown (100k)`, `119.7x–4322.8x` PostO3, `0` traps; `audit_fingerprint.py --strict`: `0/33` table hits, `0` traps.
+
+- **Shipped Tier 107 (PR #255 — Target M & N: Rust/C++20 VM Intrinsic Eligibility Expansion, Cross-Model Blind Pareto Study, & Preset/Roadmap Sync):**
+  - *VM/MBA eligibility expansion (`src/obfuscator/virtualization.cpp`, `src/obfuscator/virtualization.rs`, `src/obfuscator/mba.rs`):*
+    - Added `--vm-opaque-dispatch` support for three-way comparison intrinsics `llvm.scmp`/`llvm.ucmp` (`i1`..`i128` -> `i2`..`i64`, emitted by Rust `Ord::cmp` and C++20 `<=>`, pre-lowered branchlessly in `WorkF` so threaded VMs execute them in zero-plaintext split-share borrow-MBA; also marked poison-free in `mba.rs`), saturating float-to-int casts `llvm.fptosi.sat`/`llvm.fptoui.sat` (emitted by Rust `f as iN`/`uN` casts), and `llvm.memcpy.inline`/`llvm.memset.inline` (composing Target F ephemeral stack-decode `--array-encode-indexed` directly with `--virtualize`), verified with MCJIT + 5-target COFF/ELF/Mach-O tests (`673/673` Rust, `229/229` Python, `0/33` strict audit, `1,642/1,642` smoke).
+  - *Cross-model blind `maxproj` Pareto study (`x86_64-unknown-linux-gnu`, `--preset max-nonlinear --whole-program-lto --import-obfuscate`, stripped ELF, `--prompt-mode interop`, `refusal = False` across all 15 runs; live tools: `gdb`, `objdump`, `Unicorn`, `Z3`, `angr`, `Pushan`, `Karyo`, Python):*
+    - **Gated secrets (`11` RSA-512 midpoint dark-key + `memeq_pf` + anchored-import + C++20 RAII EH secrets)**: **`0/11` recovered across all 15 blind runs (`0/165` total)** across both `openai-codex/gpt-6.3-astra` and `stencil/google/gemini-4-carbon`.
+    - **`stencil/google/gemini-4-carbon` (`2,700s` / 45-min cap)**: **`0/100` `transform`, `0/100` `mac`, `0/11` gated, `0/2` ordinary** across all 3 tested generations (`v1.5.0` `2,123.5s / 70 steps`; `v1.6p3_ss` `2,699.8s / 116 steps`; **Target I–L `tl_base` (`846.8 KiB`, `1.44 ms` avg vs plain `1.26 ms`) `2,699.9s / 111 steps`**, exhausting the full 45-min budget).
+    - **`openai-codex/gpt-6.3-astra` (`4 × 900s` cap)**: progressed from `v1.5.0` base `948.0s / 92 steps`, `v1.6p3` base `900.1s / 88 steps`, Target A/B/C base `854.9–1,100.7s`, and Target I+J `900.1s / 103–106 steps` to **combined Target K + Rolling 32-Epoch 4-Topology Feistel Domains (`tk2_base`, `842.7 KiB`, `1.62 ms`): `1,456.4s / 157 steps` (`+61.8%` time, `+52.4%` steps, `66` Python solver iterations — breaking the 1-round 900s ceiling)** and `tk2_ss` (`1,010.7 KiB`, `1.64 ms`): `1,186.1s / 132 steps` (`+31.8%` time, Round 1 `0/100` transform & mac).
+  - *Preset-promotion Pareto decision (`--vm-stack-bytecode` & `--vm-shared-engine` kept opt-in):*
+    - On `v13_telemetry_router` (`Darwin arm64`, `seed 42`, 5 runs, `main` `10b390b`): `preset-balanced` `1.245x` (`216.8 ms`), `preset-balanced-vm` `1.344x` (`234.1 ms`), `annotations-hardened` `1.290x` (`224.6 ms`), `max-nonlinear` `4.387x` (`764.1 ms`), `WPLTO vm-hardened` **`1.57x` (`273.86 ms`, `843.5 KiB`)**, whereas **`WPLTO vm-hardened --vm-stack-bytecode`** jumped to **`1,172.33 ms` (`4.28x` slower, `875.4 KiB`)** while also allocating `4–20 KiB` of stack frame per call. Combined with `tk2_base` (`1,456.4s`, `842.7 KiB`) outperforming `tk2_ss` (`1,186.1s`, `1,010.7 KiB`) on blind Astra, both `--vm-stack-bytecode` and `--vm-shared-engine` remain deliberate opt-in modifiers rather than default preset flags.
+    - *Evidence limits:* Blind agentic evaluation covered one multi-TU C++/C binary (`maxproj`), two frontier models, and bounded 45–60 min budgets; `gpt-6.3-astra` still recovered ungated `transform`/`mac` via white-box emulation + algebraic inversion in `1,186–1,456s`, underscoring that virtualization raises analysis cost while cryptographic point functions are required for one-way secret gating.
 
 New passes or ordering changes need a supported subset, composition tests,
 measured costs, and a demonstrated benefit before becoming public options.
